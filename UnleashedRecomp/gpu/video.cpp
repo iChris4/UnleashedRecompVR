@@ -1370,8 +1370,18 @@ static bool g_vrUiUsed;
 static bool g_vrNextDrawOnPanel;
 static bool g_vrScissorOnPanel;
 
+// The boost pass being flushed is its second draw, the one within the HUD panel
+// (see RedrawVRBoostPassOnPanel).
+static bool g_vrBoostPassOnPanel;
+
 // The draw being flushed comes from DrawPrimitiveUP (for the VR log).
 static bool g_vrDrawIsUP;
+
+// The movie player's shaders (ScreenShaderInit). In stereo frames its draws go
+// on the HUD panel (PlaceVR2DPrimitiveOnPanel).
+static GuestShader* g_movieVertexShader;
+static GuestShader* g_moviePixelShader;
+static GuestVertexDeclaration* g_movieVertexDeclaration;
 
 static bool g_vrViewsLatched;
 static VRViews g_vrViews;
@@ -1457,8 +1467,11 @@ struct VRDrawStatistics
     float lastNotPerspective23;
     float lastNotPerspective33;
 
-    // Boost blur passes left without their effect.
+    // Boost blur passes left without their effect, and those drawn again within
+    // the HUD panel ([VR] VRBoostFilter). Movie draws put on the panel.
     uint32_t boostPassesNeutralised;
+    uint32_t boostPassesOnPanel;
+    uint32_t moviesOnPanel;
 
     // Depth of field passes left without their effect, and frames of cutscenes
     // shown on the floating screen.
@@ -2170,7 +2183,8 @@ static void SetVRHudOnPanel(bool onPanel)
 // The game's scissor rectangle (render-target pixels over the 2D canvas the
 // viewport covers) for a draw moved onto the HUD panel: its corners go through
 // the eye's panel matrix, and the result is their bounding box. A tilted head
-// makes the box a little larger than the moved rectangle.
+// makes the box a little larger than the moved rectangle. Without a scissor
+// test (a boost pass drawn within the panel), the whole viewport is moved.
 static RenderRect GetVRPanelScissorRect(uint32_t eye)
 {
     RenderRect viewportRect(
@@ -2182,13 +2196,14 @@ static RenderRect GetVRPanelScissorRect(uint32_t eye)
     if (g_vrPass < 0 || g_viewport.width <= 0.0f || g_viewport.height <= 0.0f)
         return viewportRect;
 
+    const RenderRect& sourceRect = g_scissorTestEnable ? g_scissorRect : viewportRect;
     const float* matrix = g_vrEyes[eye].hudMatrix.m;
     float minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
 
     for (int32_t corner = 0; corner < 4; corner++)
     {
-        float pixelX = float((corner & 1) != 0 ? g_scissorRect.right : g_scissorRect.left);
-        float pixelY = float((corner & 2) != 0 ? g_scissorRect.bottom : g_scissorRect.top);
+        float pixelX = float((corner & 1) != 0 ? sourceRect.right : sourceRect.left);
+        float pixelY = float((corner & 2) != 0 ? sourceRect.bottom : sourceRect.top);
         float x = (pixelX - g_viewport.x) / g_viewport.width * 2.0f - 1.0f;
         float y = 1.0f - (pixelY - g_viewport.y) / g_viewport.height * 2.0f;
 
@@ -2239,6 +2254,11 @@ static void NoteVRUnhandled2D(GuestShader* shader, uint32_t stride, uint32_t pos
 // Returns whether the draw goes on the panel. In single-pass stereo the vertex
 // shader moves it, for each eye (g_VREyeMode's panel bit).
 //
+// Movies (the movie player's quad, which always covers exactly the screen, its
+// letterbox drawn black) go on the panel like a TV, also when drawn into a
+// target of the screen's size other than the back buffer: in cutscenes kept
+// around the player ([VR] VRCutsceneScreen off), the 3D scene stays around them.
+//
 // A float4 position gets the panel's perspective in its w. A float3 one (the
 // shader supplies w = 1, as FxFilterT does) gets the divided position, so its
 // texture coordinates interpolate without perspective across the panel: fine
@@ -2246,7 +2266,13 @@ static void NoteVRUnhandled2D(GuestShader* shader, uint32_t stride, uint32_t pos
 static bool PlaceVR2DPrimitiveOnPanel(const uint8_t* vertices, uint8_t* uploaded, uint32_t size, uint32_t stride)
 {
     GuestShader* vertexShader = g_pipelineState.vertexShader;
-    if (g_renderTarget != g_backBuffer || vertexShader == nullptr || vertexShader->vrProjectionRegister >= 0 || vertexShader->vrHudShader)
+    bool movie = vertexShader != nullptr && vertexShader == g_movieVertexShader;
+
+    bool screenTarget = g_renderTarget == g_backBuffer || (movie && g_renderTarget != nullptr && g_backBuffer != nullptr &&
+        std::abs(int32_t(g_renderTarget->width) - int32_t(g_backBuffer->width)) <= 2 &&
+        std::abs(int32_t(g_renderTarget->height) - int32_t(g_backBuffer->height)) <= 2);
+
+    if (!screenTarget || vertexShader == nullptr || vertexShader->vrProjectionRegister >= 0 || vertexShader->vrHudShader)
         return false;
 
     GuestVertexDeclaration* declaration = g_pipelineState.vertexDeclaration;
@@ -2310,7 +2336,7 @@ static bool PlaceVR2DPrimitiveOnPanel(const uint8_t* vertices, uint8_t* uploaded
     bool coversScreen = minX <= -0.99f && minY <= -0.99f && maxX >= 0.99f && maxY >= 0.99f;
     bool withinScreen = minX >= -1.05f && minY >= -1.05f && maxX <= 1.05f && maxY <= 1.05f;
 
-    if (coversScreen && withinScreen)
+    if (coversScreen && withinScreen && !movie)
     {
         if (g_vrPass == 0)
             ++g_vrStatistics.twoDFullScreen;
@@ -2320,7 +2346,7 @@ static bool PlaceVR2DPrimitiveOnPanel(const uint8_t* vertices, uint8_t* uploaded
     }
 
     if (g_vrPass == 0)
-        ++g_vrStatistics.twoDOnPanel;
+        ++(movie ? g_vrStatistics.moviesOnPanel : g_vrStatistics.twoDOnPanel);
 
     if (g_vrSinglePass)
         return true;
@@ -2881,12 +2907,13 @@ static void LogVRStatistics()
         s.otherSize, s.lastOtherWidth, s.lastOtherHeight, s.lastOtherProjectionX, s.lastOtherProjectionY,
         sceneWidth, sceneHeight, g_vrMainLensX, g_vrMainLensY, s.noTarget, s.noViews);
 
-    LOGFN("[VR] Last 5 s, 2D draws into the back buffer: on the panel {}, full screen {}, left in place {} (last: shader {:016X}, stride {}, position type {:X}, {}). "
-        "Boost passes neutralised {}. Bloom feedback replaced {} (persistence {:.3f}, history from its own target {}). "
+    LOGFN("[VR] Last 5 s, 2D draws into the back buffer: on the panel {}, full screen {}, left in place {} (last: shader {:016X}, stride {}, position type {:X}, {}); "
+        "movies on the panel {}. Boost passes neutralised {}, drawn within the panel {}. Bloom feedback replaced {} (persistence {:.3f}, history from its own target {}). "
         "Light shaft passes {} ({} with the light behind the eye; last at {:.3f}, {:.3f}, for the left eye {:.3f}, {:.3f}). "
         "Depth of field passes neutralised {}. Cutscene frames on the screen {}. Shadow map work reused by the right eye {}.",
         s.twoDOnPanel, s.twoDFullScreen, s.twoDUnhandled, s.lastUnhandledShader, s.lastUnhandledStride,
-        s.lastUnhandledPositionType, s.lastUnhandledReason != nullptr ? s.lastUnhandledReason : "-", s.boostPassesNeutralised,
+        s.lastUnhandledPositionType, s.lastUnhandledReason != nullptr ? s.lastUnhandledReason : "-", s.moviesOnPanel,
+        s.boostPassesNeutralised, s.boostPassesOnPanel,
         s.bloomFeedbackReplaced, s.lastBloomPersistence, s.bloomHistoryFromOwnTarget,
         s.lightShaftPasses, s.lightShaftsBehind, s.lastLightShaftGame[0], s.lastLightShaftGame[1],
         s.lastLightShaftEye[0], s.lastLightShaftEye[1], s.depthOfFieldNeutralised, s.cutsceneFrames, s.shadowWorkReused);
@@ -3248,7 +3275,10 @@ static void PatchVRReflectionProjection(float* constants, uint32_t eyeIndex)
 // matches the eyes nor sits well in a headset. Unless [VR] VRBoostFilter asks
 // for them, their parameters (c150-c152: g_Param, g_Param2, g_Param3) are set
 // so that each pass outputs its source unchanged: no displacement, no blur, and
-// the brightness ring's angle at +90 degrees, where its cosine is zero.
+// the brightness ring's angle at +90 degrees, where its cosine is zero. With
+// the setting on, a stereo frame's passes are drawn that way over the whole
+// view, then again within the HUD panel with their effect, as on a screen
+// there (RedrawVRBoostPassOnPanel, PlaceVRBoostPassOnPanel).
 enum VRBoostShader : uint8_t
 {
     VR_BOOST_SHADER_NONE,
@@ -3257,10 +3287,103 @@ enum VRBoostShader : uint8_t
     VR_BOOST_SHADER_BOOST_BLUR_2D
 };
 
-static bool ShouldNeutraliseVRBoostPass()
+static bool IsVRBoostPass()
 {
     GuestShader* shader = g_pipelineState.pixelShader;
-    return g_vrPass >= 0 && shader != nullptr && shader->vrBoostShader != VR_BOOST_SHADER_NONE && !Config::VRBoostFilter;
+    return g_vrPass >= 0 && shader != nullptr && shader->vrBoostShader != VR_BOOST_SHADER_NONE;
+}
+
+static bool ShouldNeutraliseVRBoostPass()
+{
+    return IsVRBoostPass() && !g_vrBoostPassOnPanel && (!Config::VRBoostFilter || IsVRFrameImmersive());
+}
+
+static bool ShouldPlaceVRBoostPassOnPanel()
+{
+    return IsVRBoostPass() && g_vrBoostPassOnPanel;
+}
+
+// Where a point of the game's screen (texture coordinates, v down) is in the
+// eye's image when that screen is the HUD panel. False behind the eye.
+static bool GetVRPanelPoint(uint32_t eye, float u, float v, float& eyeU, float& eyeV)
+{
+    const float* matrix = g_vrEyes[eye].hudMatrix.m;
+    float x = u * 2.0f - 1.0f;
+    float y = 1.0f - v * 2.0f;
+
+    float clipX = x * matrix[0] + y * matrix[4] + matrix[12];
+    float clipY = x * matrix[1] + y * matrix[5] + matrix[13];
+    float clipW = x * matrix[3] + y * matrix[7] + matrix[15];
+
+    if (clipW <= 1.0e-4f)
+        return false;
+
+    eyeU = (clipX / clipW + 1.0f) * 0.5f;
+    eyeV = (1.0f - clipY / clipW) * 0.5f;
+    return true;
+}
+
+// A boost pass drawn within the HUD panel (its scissor rectangle there): the
+// centre (g_Param2.xy, texture coordinates) moves to where it is on the panel,
+// and its sizes scale with the panel's width and height in the eye's image
+// (su, sv). FxBoostBlur measures distances with the vertical offset divided by
+// the aspect ratio (g_CameraNearFarAspect.z, c25.z), which keeps the ring's
+// shape once that is multiplied by sv / su; the other two measure plain texture
+// coordinates and scale by the mean size. Each blur's direction comes from the
+// offset to the centre (BoostBlur) or from g_Param2.zw scaled by v
+// (BoostBlur2D, matched at the panel's centre). Returns false without a panel
+// in view, the pass then left without its effect.
+static bool PlaceVRBoostPassOnPanel(float* constants, uint32_t eye)
+{
+    float left, middleV, right, unusedV, middleU, top, unusedU, bottom, centreU, centreV;
+
+    if (!GetVRPanelPoint(eye, 0.0f, 0.5f, left, middleV) || !GetVRPanelPoint(eye, 1.0f, 0.5f, right, unusedV) ||
+        !GetVRPanelPoint(eye, 0.5f, 0.0f, middleU, top) || !GetVRPanelPoint(eye, 0.5f, 1.0f, unusedU, bottom))
+    {
+        return false;
+    }
+
+    float* param2 = constants + 151 * 4;
+    float* param3 = constants + 152 * 4;
+
+    float su = right - left;
+    float sv = bottom - top;
+    if (su <= 1.0e-4f || sv <= 1.0e-4f || !GetVRPanelPoint(eye, param2[0], param2[1], centreU, centreV))
+        return false;
+
+    float s = std::sqrt(su * sv);
+    param2[0] = centreU;
+    param2[1] = centreV;
+
+    switch (g_pipelineState.pixelShader->vrBoostShader)
+    {
+    case VR_BOOST_SHADER_FX_BOOST_BLUR:
+        // Ring radius g_Param2.w and width g_Param3.x, displacement g_Param3.y.
+        constants[25 * 4 + 2] *= sv / su;
+        param2[3] *= su;
+        param3[0] *= su;
+        param3[1] *= s;
+        break;
+
+    case VR_BOOST_SHADER_BOOST_BLUR:
+        // Ring radius g_Param2.w (its width is relative), displacement g_Param3.y.
+        param2[3] *= s;
+        param3[1] *= s;
+        break;
+
+    case VR_BOOST_SHADER_BOOST_BLUR_2D:
+    {
+        // Ring radius g_Param3.x, displacement g_Param3.z, blur g_Param2.zw * v.
+        float gradient = 0.5f / std::max(top + sv * 0.5f, 0.05f);
+        param3[0] *= s;
+        param3[2] *= s;
+        param2[2] *= su * gradient;
+        param2[3] *= sv * gradient;
+        break;
+    }
+    }
+
+    return true;
 }
 
 static void NeutraliseVRBoostPass(float* constants, bool count)
@@ -6431,7 +6554,7 @@ static void FlushViewport()
 
         for (uint32_t i = 0; i < scissorCount; i++)
         {
-            if (g_scissorTestEnable && g_vrScissorOnPanel)
+            if (g_vrScissorOnPanel && (g_scissorTestEnable || g_vrBoostPassOnPanel))
             {
                 scissorRects[i] = GetVRPanelScissorRect(g_vrSinglePass ? i : uint32_t(g_vrPass));
             }
@@ -8183,13 +8306,15 @@ static void DrawForVREyes(const T& draw)
 
 static void FlushRenderStateForRenderThread()
 {
-    // VR: only a draw just put on the HUD panel has its scissor moved there.
+    // VR: only a draw just put on the HUD panel has its scissor moved there, and
+    // a boost pass drawn again within it (its vertices staying where they are).
     bool vrDrawOnPanel = g_vrNextDrawOnPanel;
     g_vrNextDrawOnPanel = false;
 
-    if (vrDrawOnPanel != g_vrScissorOnPanel)
+    bool vrScissorOnPanel = vrDrawOnPanel || g_vrBoostPassOnPanel;
+    if (vrScissorOnPanel != g_vrScissorOnPanel)
     {
-        g_vrScissorOnPanel = vrDrawOnPanel;
+        g_vrScissorOnPanel = vrScissorOnPanel;
         g_dirtyStates.scissorRect = true;
     }
 
@@ -8303,6 +8428,7 @@ static void FlushRenderStateForRenderThread()
 
     VRDrawKind vrDrawKind = (g_vrPass >= 0) ? GetVRDrawKind(renderTarget, depthStencil) : VRDrawKind::None;
     bool vrNeutraliseBoost = ShouldNeutraliseVRBoostPass();
+    bool vrPlaceBoostOnPanel = ShouldPlaceVRBoostPassOnPanel();
     bool vrReplaceBloomFeedback = ShouldReplaceVRBloomFeedback();
     bool vrPatchLightShafts = ShouldPatchVRLightShafts();
     bool vrNeutraliseDepthOfField = ShouldNeutraliseVRDepthOfField();
@@ -8335,7 +8461,7 @@ static void FlushRenderStateForRenderThread()
             vrPixelPatchShader = g_pipelineState.pixelShader;
     }
 
-    if (vrNeutraliseBoost || vrReplaceBloomFeedback || vrPatchLightShafts || vrNeutraliseDepthOfField)
+    if (vrNeutraliseBoost || vrPlaceBoostOnPanel || vrReplaceBloomFeedback || vrPatchLightShafts || vrNeutraliseDepthOfField)
         vrPixelPatchShader = g_pipelineState.pixelShader;
 
     if (vrReplaceBloomFeedback != g_vrSharedPatch)
@@ -8456,6 +8582,14 @@ static void FlushRenderStateForRenderThread()
             if (vrNeutraliseBoost)
                 NeutraliseVRBoostPass(constants, count);
 
+            if (vrPlaceBoostOnPanel)
+            {
+                if (PlaceVRBoostPassOnPanel(constants, vrFirstEye + i))
+                    g_vrStatistics.boostPassesOnPanel += count ? 1 : 0;
+                else
+                    NeutraliseVRBoostPass(constants, false);
+            }
+
             if (vrReplaceBloomFeedback)
                 ReplaceVRBloomFeedbackWeight(constants);
 
@@ -8490,6 +8624,27 @@ static void FlushRenderStateForRenderThread()
         commandList->setIndexBuffer(&g_indexBufferView);
 
     g_dirtyStates = DirtyStates(false);
+}
+
+// VR, [VR] VRBoostFilter on: a boost pass of a stereo frame, just drawn over the
+// whole view without its effect, is drawn again within the HUD panel with it
+// (see VRBoostShader). `draw` is the draw's DrawForVREyes callback.
+template<typename T>
+static void RedrawVRBoostPassOnPanel(const T& draw)
+{
+    if (!Config::VRBoostFilter || !IsVRBoostPass() || !IsVRFrameImmersive())
+        return;
+
+    g_vrBoostPassOnPanel = true;
+    g_dirtyStates.pixelShaderConstants = true;
+    g_dirtyStates.scissorRect = true;
+
+    FlushRenderStateForRenderThread();
+    DrawForVREyes(draw);
+
+    // The next draw uploads its constants again, without the panel's.
+    g_vrBoostPassOnPanel = false;
+    g_dirtyStates.pixelShaderConstants = true;
 }
 
 static RenderPrimitiveTopology ConvertPrimitiveType(uint32_t primitiveType)
@@ -8595,13 +8750,16 @@ static void ProcDrawPrimitive(const RenderCommand& cmd)
 
     auto& commandList = g_commandLists[g_frame];
 
-    DrawForVREyes([&](uint32_t instances)
+    auto draw = [&](uint32_t instances)
         {
             if (indexCount > 0)
                 commandList->drawIndexedInstanced(indexCount, args.primitiveCount / indexCount * instances, 0, 0, 0);
             else
                 commandList->drawInstanced(args.primitiveCount, instances, args.startVertex, 0);
-        });
+        };
+
+    DrawForVREyes(draw);
+    RedrawVRBoostPassOnPanel(draw);
 }
 
 static void DrawIndexedPrimitive(GuestDevice* device, uint32_t primitiveType, int32_t baseVertexIndex, uint32_t startIndex, uint32_t primCount)
@@ -8635,10 +8793,13 @@ static void ProcDrawIndexedPrimitive(const RenderCommand& cmd)
 
     FlushRenderStateForRenderThread();
 
-    DrawForVREyes([&](uint32_t instances)
+    auto draw = [&](uint32_t instances)
         {
             g_commandLists[g_frame]->drawIndexedInstanced(args.primCount, instances, args.startIndex, args.baseVertexIndex, 0);
-        });
+        };
+
+    DrawForVREyes(draw);
+    RedrawVRBoostPassOnPanel(draw);
 }
 
 static void DrawPrimitiveUP(GuestDevice* device, uint32_t primitiveType, uint32_t primitiveCount, void* vertexStreamZeroData, uint32_t vertexStreamZeroStride)
@@ -8713,15 +8874,18 @@ static void ProcDrawPrimitiveUP(const RenderCommand& cmd)
 
     g_vrDrawIsUP = true;
     FlushRenderStateForRenderThread();
-    g_vrDrawIsUP = false;
 
-    DrawForVREyes([&](uint32_t instances)
+    auto draw = [&](uint32_t instances)
         {
             if (indexCount != 0)
                 g_commandLists[g_frame]->drawIndexedInstanced(indexCount, instances, 0, 0, 0);
             else
                 g_commandLists[g_frame]->drawInstanced(args.primitiveCount, instances, 0, 0);
-        });
+        };
+
+    DrawForVREyes(draw);
+    RedrawVRBoostPassOnPanel(draw);
+    g_vrDrawIsUP = false;
 }
 
 static const char* ConvertDeclUsage(uint32_t usage)
@@ -10007,10 +10171,6 @@ PPC_FUNC(sub_82E9F048)
     PPC_STORE_U32(ctx.r4.u32 + 44, PPC_LOAD_U32(ctx.r4.u32 + 8)); // Width
     PPC_STORE_U32(ctx.r4.u32 + 48, PPC_LOAD_U32(ctx.r4.u32 + 12)); // Height
 }
-
-static GuestShader* g_movieVertexShader;
-static GuestShader* g_moviePixelShader;
-static GuestVertexDeclaration* g_movieVertexDeclaration;
 
 static void ScreenShaderInit(be<uint32_t>* a1, uint32_t a2, uint32_t a3, GuestVertexElement* vertexElements)
 {

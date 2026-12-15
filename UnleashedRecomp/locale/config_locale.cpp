@@ -1126,12 +1126,12 @@ CONFIG_DEFINE_LOCALE(VRDepthOfField)
 
 CONFIG_DEFINE_LOCALE(VRBoostFilter)
 {
-    { ELanguage::English,  { "Boost Effects", "Show the screen distortion and blur while boosting." } },
-    { ELanguage::Japanese, { "ブーストエフェクト", "ブースト[中:ちゅう]の\u200B[画面:がめん]の\u200B[歪:ゆが]みと\u200Bぼかしを\u200B[表示:ひょうじ]します" } },
-    { ELanguage::German,   { "Boost-Effekte", "Zeigt die Bildverzerrung und Unschärfe beim Boosten." } },
-    { ELanguage::French,   { "Effets de Boost", "Affiche la distorsion et le flou de l'écran pendant le Boost." } },
-    { ELanguage::Spanish,  { "Efectos de Boost", "Muestra la distorsión y el desenfoque de la pantalla al usar el Boost." } },
-    { ELanguage::Italian,  { "Effetti Boost", "Mostra la distorsione e la sfocatura dello schermo durante il Boost." } }
+    { ELanguage::English,  { "Boost Effects", "Show the screen distortion and blur while boosting, on the HUD panel." } },
+    { ELanguage::Japanese, { "ブーストエフェクト", "ブースト[中:ちゅう]の\u200B[画面:がめん]の\u200B[歪:ゆが]みと\u200Bぼかしを\u200BHUDパネルに\u200B[表示:ひょうじ]します" } },
+    { ELanguage::German,   { "Boost-Effekte", "Zeigt die Bildverzerrung und Unschärfe beim Boosten auf der HUD-Tafel." } },
+    { ELanguage::French,   { "Effets de Boost", "Affiche la distorsion et le flou de l'écran pendant le Boost, sur le panneau de l'interface." } },
+    { ELanguage::Spanish,  { "Efectos de Boost", "Muestra la distorsión y el desenfoque de la pantalla al usar el Boost, en el panel de la interfaz." } },
+    { ELanguage::Italian,  { "Effetti Boost", "Mostra la distorsione e la sfocatura dello schermo durante il Boost, sul pannello dell'interfaccia." } }
 };
 
 CONFIG_DEFINE_LOCALE(VRBloomPersistence)
