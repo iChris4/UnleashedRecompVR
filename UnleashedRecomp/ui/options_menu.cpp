@@ -1303,6 +1303,7 @@ static void DrawConfigOptions()
             DrawConfigOption(rowCount++, yOffset, &Config::VRWorldScale, true, nullptr, 0.25f, 1.0f, 4.0f);
             DrawConfigOption(rowCount++, yOffset, &Config::VRHudDistance, true, nullptr, 0.5f, 1.5f, 5.0f);
             DrawConfigOption(rowCount++, yOffset, &Config::VRHudWidth, true, nullptr, 0.4f, 1.4f, 4.0f);
+            DrawConfigOption(rowCount++, yOffset, &Config::VRHudMarkerDepth, true);
             DrawConfigOption(rowCount++, yOffset, &Config::VRScreenDistance, true, nullptr, 0.5f, 2.5f, 10.0f);
             DrawConfigOption(rowCount++, yOffset, &Config::VRScreenWidth, true, nullptr, 0.5f, 3.0f, 10.0f);
             DrawConfigOption(rowCount++, yOffset, &Config::VRLockRoll, true);

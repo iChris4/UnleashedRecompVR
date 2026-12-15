@@ -21,6 +21,11 @@ struct Video
     // floats). False before a stereo frame was drawn recently.
     static bool GetVRCameraState(float& lensX, float& lensY, float horizonLock[16]);
 
+    // VR: the HUD panel scale the CSD draws the game thread issues from now on are
+    // put on the panel with (a HUD marker's, which puts it at its target's depth;
+    // 0 for the panel itself). Returns the previous one.
+    static float SetVRHudMarkerScale(float scale);
+
     static inline uint32_t s_viewportWidth;
     static inline uint32_t s_viewportHeight;
 

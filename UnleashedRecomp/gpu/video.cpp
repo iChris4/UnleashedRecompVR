@@ -28,6 +28,7 @@
 #include <ui/game_window.h>
 #include <ui/black_bar.h>
 #include <patches/aspect_ratio_patches.h>
+#include <patches/camera_patches.h>
 #include <patches/inspire_patches.h>
 #include <user/config.h>
 #include <sdl_listener.h>
@@ -1145,6 +1146,7 @@ struct RenderCommand
             uint32_t vertexStreamZeroSize;
             uint32_t vertexStreamZeroStride;
             CsdFilterState csdFilterState;
+            float vrHudMarkerScale;
         } drawPrimitiveUP;
 
         struct 
@@ -1356,7 +1358,13 @@ struct VREyeState
     // The HUD canvas (normalised device coordinates) on a panel in front of the
     // game camera, as this eye sees it: clip = [x, y, 0, 1] * hudMatrix.
     XrMatrix hudMatrix;
+
+    // The levelled view space (the panel's) to this eye's clip space, x, y and w.
+    XrMatrix clipFromLevelled;
 };
+
+// The HUD panel in the levelled view space: [x, y, 0, 1] * panel = its point.
+static XrMatrix g_vrHudPanel = XrMatrixIdentity();
 
 // The UI drawn with ImGui in stereo frames: drawn once into this texture during
 // the left eye's pass, then put on the HUD panel in each eye.
@@ -1375,6 +1383,21 @@ static bool g_vrUiUsed;
 // panel with it.
 static bool g_vrNextDrawOnPanel;
 static bool g_vrScissorOnPanel;
+
+// HUD markers at their target's depth ([VR] VRHudMarkerDepth): a CSD draw of a
+// marker is put on the HUD panel scaled about the game camera by this factor
+// (its target's distance over the panel's), which keeps its size as seen from
+// the camera and puts it where its target is. The game thread sets the scale
+// while it renders a marker's CSD scene (Video::SetVRHudMarkerScale), and each
+// DrawPrimitiveUP carries it. Like g_vrNextDrawOnPanel, the next draw's scale is
+// consumed by FlushRenderStateForRenderThread; g_vrDrawMarkerScale is the
+// flushed draw's (its scissor rectangle follows it), and single-pass stereo
+// keeps the scale the shared constants' panel matrices were made with. 0 is the
+// panel itself.
+static float g_guestVRHudMarkerScale;
+static float g_vrNextDrawMarkerScale;
+static float g_vrDrawMarkerScale;
+static float g_vrSharedHudMarkerScale;
 
 // The boost pass being flushed is its second draw, the one within the HUD panel
 // (see RedrawVRBoostPassOnPanel).
@@ -1487,6 +1510,12 @@ struct VRDrawStatistics
     uint32_t boostPassesNeutralised;
     uint32_t boostPassesOnPanel;
     uint32_t moviesOnPanel;
+
+    // CSD draws of HUD markers put at their target's depth, and the nearest and
+    // farthest of those depths (metres).
+    uint32_t hudMarkerDraws;
+    float hudMarkerNearest;
+    float hudMarkerFarthest;
 
     // Depth of field passes left without their effect, and frames of cutscenes
     // shown on the floating screen, those of movies among them.
@@ -2091,6 +2120,8 @@ static void LatchVRViews()
     panel.m[5] = halfWidth / aspectRatio;
     panel.m[14] = -std::max(0.1f, Config::VRHudDistance.Value) * unitsPerMeter;
 
+    g_vrHudPanel = panel;
+
     XrMatrix horizonLock = GetVRHorizonLock();
 
     for (size_t i = 0; i < 2; i++)
@@ -2111,7 +2142,8 @@ static void LatchVRViews()
         projection.m[9] = eyeState.projectionTerms[3];
         projection.m[11] = -1.0f;
 
-        eyeState.hudMatrix = XrMatrixMultiply(XrMatrixMultiply(panel, eyeFromLevelled), projection);
+        eyeState.clipFromLevelled = XrMatrixMultiply(eyeFromLevelled, projection);
+        eyeState.hudMatrix = XrMatrixMultiply(panel, eyeState.clipFromLevelled);
     }
 
     g_vrEyesValid = true;
@@ -2122,8 +2154,26 @@ static void LatchVRViews()
         for (size_t i = 0; i < 2; i++)
             memcpy(g_sharedConstants.vrHudMatrix[i], g_vrEyes[i].hudMatrix.m, sizeof(g_sharedConstants.vrHudMatrix[i]));
 
+        g_vrSharedHudMarkerScale = 0.0f;
         g_dirtyStates.sharedConstants = true;
     }
+}
+
+// The HUD panel as an eye sees it, or for a HUD marker (markerScale > 0) the
+// panel scaled about the game camera, which moves each point of the canvas along
+// its direction from the camera (see g_guestVRHudMarkerScale).
+static XrMatrix GetVRHudMatrix(uint32_t eye, float markerScale)
+{
+    const VREyeState& eyeState = g_vrEyes[eye];
+    if (markerScale <= 0.0f)
+        return eyeState.hudMatrix;
+
+    XrMatrix panel = g_vrHudPanel;
+    panel.m[0] *= markerScale;
+    panel.m[5] *= markerScale;
+    panel.m[14] *= markerScale;
+
+    return XrMatrixMultiply(panel, eyeState.clipFromLevelled);
 }
 
 // The frame is shown in stereo (so far, during the left eye's pass).
@@ -2179,18 +2229,21 @@ static void NoteVRViewLocked(uint32_t& counter, const char* kind)
     memset(s.lastViewLockedProjection, 0, sizeof(s.lastViewLockedProjection));
 }
 
-static void SetVRHudOnPanel(bool onPanel)
+static void SetVRHudOnPanel(bool onPanel, float markerScale = 0.0f)
 {
-    // Single-pass stereo: the matrices are set with the views (LatchVRViews), and
-    // the draw's eye mode carries the panel bit (FlushRenderStateForRenderThread).
+    markerScale = onPanel ? markerScale : 0.0f;
+
+    // Single-pass stereo: the matrices are set with the views (LatchVRViews), or
+    // for a marker when the draw is flushed, and the draw's eye mode carries the
+    // panel bit (FlushRenderStateForRenderThread).
     if (!g_vrSinglePass)
     {
         if (onPanel)
         {
-            const float* matrix = g_vrEyes[g_vrPass].hudMatrix.m;
-            if (memcmp(g_sharedConstants.vrHudMatrix[0], matrix, sizeof(g_sharedConstants.vrHudMatrix[0])) != 0)
+            XrMatrix matrix = GetVRHudMatrix(g_vrPass, markerScale);
+            if (memcmp(g_sharedConstants.vrHudMatrix[0], matrix.m, sizeof(g_sharedConstants.vrHudMatrix[0])) != 0)
             {
-                memcpy(g_sharedConstants.vrHudMatrix[0], matrix, sizeof(g_sharedConstants.vrHudMatrix[0]));
+                memcpy(g_sharedConstants.vrHudMatrix[0], matrix.m, sizeof(g_sharedConstants.vrHudMatrix[0]));
                 g_dirtyStates.sharedConstants = true;
             }
         }
@@ -2199,6 +2252,7 @@ static void SetVRHudOnPanel(bool onPanel)
     }
 
     g_vrNextDrawOnPanel = onPanel;
+    g_vrNextDrawMarkerScale = markerScale;
 }
 
 // The game's scissor rectangle (render-target pixels over the 2D canvas the
@@ -2218,7 +2272,8 @@ static RenderRect GetVRPanelScissorRect(uint32_t eye)
         return viewportRect;
 
     const RenderRect& sourceRect = g_scissorTestEnable ? g_scissorRect : viewportRect;
-    const float* matrix = g_vrEyes[eye].hudMatrix.m;
+    XrMatrix hudMatrix = GetVRHudMatrix(eye, g_vrDrawMarkerScale);
+    const float* matrix = hudMatrix.m;
     float minX = FLT_MAX, minY = FLT_MAX, maxX = -FLT_MAX, maxY = -FLT_MAX;
 
     for (int32_t corner = 0; corner < 4; corner++)
@@ -2834,6 +2889,13 @@ bool Video::GetVRCameraState(float& lensX, float& lensY, float horizonLock[16])
     return true;
 }
 
+float Video::SetVRHudMarkerScale(float scale)
+{
+    float previous = g_guestVRHudMarkerScale;
+    g_guestVRHudMarkerScale = scale;
+    return previous;
+}
+
 static const char* GetVRFormatName(RenderFormat format)
 {
     switch (format)
@@ -2939,6 +3001,13 @@ static void LogVRStatistics()
         s.bloomFeedbackReplaced, s.lastBloomPersistence, s.bloomHistoryFromOwnTarget,
         s.lightShaftPasses, s.lightShaftsBehind, s.lastLightShaftGame[0], s.lastLightShaftGame[1],
         s.lastLightShaftEye[0], s.lastLightShaftEye[1], s.depthOfFieldNeutralised, s.cutsceneFrames, s.movieScreenFrames, s.shadowWorkReused);
+
+    VRMarkerStatistics markers = TakeVRMarkerStatistics();
+
+    LOGFN("[VR] Last 5 s, HUD markers: projections {} ({} with a depth, {} without a camera matrix), scenes moved to one {}, "
+        "rendered at their target's depth {}; CSD draws at their target's depth {} ({:.1f} to {:.1f} m).",
+        markers.projections, markers.projectionsWithDepth, markers.projectionsWithoutMatrix, markers.scenesMoved,
+        markers.scenesRendered, s.hudMarkerDraws, s.hudMarkerNearest, s.hudMarkerFarthest);
 
     if (s.timedFrames != 0)
     {
@@ -8334,13 +8403,39 @@ static void FlushRenderStateForRenderThread()
     // VR: only a draw just put on the HUD panel has its scissor moved there, and
     // a boost pass drawn again within it (its vertices staying where they are).
     bool vrDrawOnPanel = g_vrNextDrawOnPanel;
+    float vrDrawMarkerScale = vrDrawOnPanel ? g_vrNextDrawMarkerScale : 0.0f;
     g_vrNextDrawOnPanel = false;
+    g_vrNextDrawMarkerScale = 0.0f;
 
     bool vrScissorOnPanel = vrDrawOnPanel || g_vrBoostPassOnPanel;
-    if (vrScissorOnPanel != g_vrScissorOnPanel)
+    if (vrScissorOnPanel != g_vrScissorOnPanel || vrDrawMarkerScale != g_vrDrawMarkerScale)
     {
         g_vrScissorOnPanel = vrScissorOnPanel;
+        g_vrDrawMarkerScale = vrDrawMarkerScale;
         g_dirtyStates.scissorRect = true;
+    }
+
+    // Single-pass stereo: a draw on the panel reads both eyes' panel matrices from
+    // the shared constants; a marker's are the panel scaled for it.
+    if (g_vrSinglePass && vrDrawOnPanel && g_vrEyesValid && vrDrawMarkerScale != g_vrSharedHudMarkerScale)
+    {
+        for (uint32_t i = 0; i < 2; i++)
+        {
+            XrMatrix matrix = GetVRHudMatrix(i, vrDrawMarkerScale);
+            memcpy(g_sharedConstants.vrHudMatrix[i], matrix.m, sizeof(g_sharedConstants.vrHudMatrix[i]));
+        }
+
+        g_vrSharedHudMarkerScale = vrDrawMarkerScale;
+        g_dirtyStates.sharedConstants = true;
+    }
+
+    if (vrDrawMarkerScale > 0.0f && g_vrPass == 0)
+    {
+        VRDrawStatistics& s = g_vrStatistics;
+        float depth = vrDrawMarkerScale * std::max(0.1f, Config::VRHudDistance.Value);
+        s.hudMarkerNearest = s.hudMarkerDraws == 0 ? depth : std::min(s.hudMarkerNearest, depth);
+        s.hudMarkerFarthest = s.hudMarkerDraws == 0 ? depth : std::max(s.hudMarkerFarthest, depth);
+        ++s.hudMarkerDraws;
     }
 
     auto renderTarget = g_pipelineState.colorWriteEnable ? g_renderTarget : nullptr;
@@ -8843,7 +8938,8 @@ static void DrawPrimitiveUP(GuestDevice* device, uint32_t primitiveType, uint32_
     cmd.drawPrimitiveUP.vertexStreamZeroSize = primitiveCount * vertexStreamZeroStride;
     cmd.drawPrimitiveUP.vertexStreamZeroStride = vertexStreamZeroStride;
     cmd.drawPrimitiveUP.csdFilterState = g_csdFilterState;
-    
+    cmd.drawPrimitiveUP.vrHudMarkerScale = g_guestVRHudMarkerScale;
+
     queue.submit();
 }
 
@@ -8891,7 +8987,7 @@ static void ProcDrawPrimitiveUP(const RenderCommand& cmd)
     {
         bool untextured = g_pipelineState.vertexShader->vrHash == 0xB1086A4947A797DE; // csd_no_tex_vs
         bool viewLocked = untextured && CoversVRHudCanvas(args.vertexStreamZeroData, args.vertexStreamZeroSize, args.vertexStreamZeroStride);
-        SetVRHudOnPanel(IsVRFrameImmersive() && !viewLocked);
+        SetVRHudOnPanel(IsVRFrameImmersive() && !viewLocked, args.vrHudMarkerScale);
 
         if (viewLocked)
             NoteVRViewLocked(g_vrStatistics.viewLockedCsd, "untextured CSD covering the canvas");

@@ -228,19 +228,49 @@ static void GetViewport(void* application, be<uint32_t>* width, be<uint32_t>* he
 
 GUEST_FUNCTION_HOOK(sub_82E169B8, GetViewport);
 
+// VR: the depth of the point ComputeScreenPosition projected, along the game
+// camera's view axis (game units), or 0. The function leaves the view-projection
+// matrix it transformed the point with in its stack frame (400 bytes, the matrix
+// at +272, row vectors): w = [point, 1] * its last column. That column is the
+// camera's backward axis for a perspective projection, a unit vector, which is
+// checked.
+static float GetVRProjectedDepth(uint8_t* base, uint32_t stackPointer, const float point[3], bool& withMatrix)
+{
+    auto matrix = reinterpret_cast<be<float>*>(base + stackPointer - 400 + 272);
+    float column[4] = { matrix[3], matrix[7], matrix[11], matrix[15] };
+
+    float lengthSquared = column[0] * column[0] + column[1] * column[1] + column[2] * column[2];
+    withMatrix = std::abs(lengthSquared - 1.0f) < 0.01f;
+    if (!withMatrix)
+        return 0.0f;
+
+    return std::max(0.0f, point[0] * column[0] + point[1] * column[1] + point[2] * column[2] + column[3]);
+}
+
 // SWA::CGameDocument::ComputeScreenPosition
 PPC_FUNC_IMPL(__imp__sub_8250FC70);
 PPC_FUNC(sub_8250FC70)
 {
+    uint32_t stackPointer = ctx.r1.u32;
+    auto worldPosition = reinterpret_cast<be<float>*>(base + ctx.r5.u32);
+    float point[3] = { worldPosition[0], worldPosition[1], worldPosition[2] };
+
     __imp__sub_8250FC70(ctx, base);
+
+    bool withMatrix = false;
+    float viewDepth = VR::IsActive() ? GetVRProjectedDepth(base, stackPointer, point, withMatrix) : 0.0f;
 
     auto position = reinterpret_cast<be<float>*>(base + ctx.r3.u32);
     float x = position[0];
     float y = position[1];
-    MapVRScreenPosition(x, y);
+    float markerScale = 0.0f;
+    bool mapped = MapVRScreenPosition(x, y, viewDepth, &markerScale);
 
     position[0] = (x / 1280.0f * Video::s_viewportWidth - g_aspectRatioOffsetX) / g_aspectRatioScale;
     position[1] = (y / 720.0f * Video::s_viewportHeight - g_aspectRatioOffsetY) / g_aspectRatioScale;
+
+    if (mapped)
+        NoteVRMarkerProjection(position[0], markerScale, withMatrix);
 }
 
 void ComputeScreenPositionMidAsmHook(PPCRegister& f1, PPCRegister& f2)
@@ -860,7 +890,32 @@ PPC_FUNC(sub_830BC640)
         }
     }
 
+    // VR: a HUD marker's scene is drawn at its target's depth (scenes it renders
+    // within keep that unless they are markers themselves).
+    float markerScale = VR::IsActive() ? GetVRSceneMarkerScale(ctx.r3.u32) : 0.0f;
+    if (markerScale > 0.0f)
+    {
+        float previousScale = Video::SetVRHudMarkerScale(markerScale);
+        __imp__sub_830BC640(ctx, base);
+        Video::SetVRHudMarkerScale(previousScale);
+        return;
+    }
+
     __imp__sub_830BC640(ctx, base);
+}
+
+// Chao::CSD::CScene::SetPosition (canvas pixels)
+PPC_FUNC_IMPL(__imp__sub_830BB3D0);
+PPC_FUNC(sub_830BB3D0)
+{
+    uint32_t scene = ctx.r3.u32;
+    float x = float(ctx.f1.f64);
+
+    __imp__sub_830BB3D0(ctx, base);
+
+    // VR: the scene of a HUD marker is moved to the position ComputeScreenPosition returned.
+    if (VR::IsActive())
+        NoteVRSceneMoved(scene, x);
 }
 
 // Chao::CSD::Scene::Render

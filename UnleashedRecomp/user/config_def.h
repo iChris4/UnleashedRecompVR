@@ -82,6 +82,7 @@ CONFIG_DEFINE_LOCALISED("VR", float, VRScreenDistance, 2.5f);
 CONFIG_DEFINE_LOCALISED("VR", float, VRScreenWidth, 3.0f);
 CONFIG_DEFINE_LOCALISED("VR", float, VRHudDistance, 1.5f);
 CONFIG_DEFINE_LOCALISED("VR", float, VRHudWidth, 1.4f);
+CONFIG_DEFINE_LOCALISED("VR", bool, VRHudMarkerDepth, true);
 CONFIG_DEFINE_LOCALISED("VR", bool, VRBoostFilter, false);
 CONFIG_DEFINE_LOCALISED("VR", bool, VRBloomPersistence, false);
 CONFIG_DEFINE_LOCALISED("VR", bool, VRDepthOfField, false);

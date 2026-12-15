@@ -21,8 +21,11 @@ static bool IsVRFramingActive()
     return VR::IsActive() && !IsVRCutsceneOnScreen() && !IsWorldMapActive();
 }
 
-bool MapVRScreenPosition(float& x, float& y)
+bool MapVRScreenPosition(float& x, float& y, float viewDepth, float* markerScale)
 {
+    if (markerScale != nullptr)
+        *markerScale = 0.0f;
+
     if (!IsVRFramingActive())
         return false;
 
@@ -59,7 +62,121 @@ bool MapVRScreenPosition(float& x, float& y)
 
     x = (canvasX + 1.0f) * 640.0f;
     y = (1.0f - canvasY) * 360.0f;
+
+    // The target is viewDepth times the direction (whose view-space depth is 1):
+    // the panel scaled about the camera by its levelled depth over the panel's
+    // distance passes through it. Not nearer than half a metre.
+    if (markerScale != nullptr && viewDepth > 0.0f && Config::VRHudMarkerDepth)
+    {
+        float unitsPerMeter = std::clamp(Config::VRWorldScale.Value, 0.001f, 1000.0f);
+        float depth = viewDepth * -levelled[2] / unitsPerMeter;
+        *markerScale = std::max(depth, 0.5f) / distance;
+    }
+
     return true;
+}
+
+static std::mutex g_vrMarkerMutex;
+static bool g_vrMarkerProjectionValid;
+static float g_vrMarkerProjectionX;
+static float g_vrMarkerProjectionScale;
+
+struct VRMarkerScene
+{
+    float scale;
+    uint32_t translation[2];
+};
+
+static ankerl::unordered_dense::map<uint32_t, VRMarkerScene> g_vrMarkerScenes;
+static VRMarkerStatistics g_vrMarkerStatistics;
+
+// A Chao::CSD::CScene's translation as CScene::SetPosition stores it (in the
+// first member of its motion pattern), as raw words.
+static bool GetCsdSceneTranslation(uint32_t scene, uint32_t translation[2])
+{
+    if (scene == 0)
+        return false;
+
+    uint32_t motionPattern = *reinterpret_cast<be<uint32_t>*>(g_memory.Translate(scene + 0x98));
+    if (motionPattern == 0)
+        return false;
+
+    uint32_t member = *reinterpret_cast<be<uint32_t>*>(g_memory.Translate(motionPattern + 0xC));
+    if (member == 0)
+        return false;
+
+    translation[0] = *reinterpret_cast<uint32_t*>(g_memory.Translate(member + 0x2C));
+    translation[1] = *reinterpret_cast<uint32_t*>(g_memory.Translate(member + 0x30));
+    return true;
+}
+
+void NoteVRMarkerProjection(float x, float markerScale, bool withMatrix)
+{
+    std::lock_guard lock(g_vrMarkerMutex);
+    g_vrMarkerProjectionValid = true;
+    g_vrMarkerProjectionX = x;
+    g_vrMarkerProjectionScale = markerScale;
+
+    ++g_vrMarkerStatistics.projections;
+
+    if (markerScale > 0.0f)
+        ++g_vrMarkerStatistics.projectionsWithDepth;
+
+    if (!withMatrix)
+        ++g_vrMarkerStatistics.projectionsWithoutMatrix;
+}
+
+void NoteVRSceneMoved(uint32_t scene, float x)
+{
+    std::lock_guard lock(g_vrMarkerMutex);
+
+    // The callers pass the x they were given as is (some move the y). A scene
+    // moved anywhere else is no longer a marker.
+    if (g_vrMarkerProjectionValid && g_vrMarkerProjectionScale > 0.0f && x == g_vrMarkerProjectionX)
+    {
+        VRMarkerScene marker;
+        marker.scale = g_vrMarkerProjectionScale;
+
+        if (GetCsdSceneTranslation(scene, marker.translation))
+        {
+            g_vrMarkerScenes[scene] = marker;
+            ++g_vrMarkerStatistics.scenesMoved;
+            return;
+        }
+    }
+
+    if (!g_vrMarkerScenes.empty())
+        g_vrMarkerScenes.erase(scene);
+}
+
+float GetVRSceneMarkerScale(uint32_t scene)
+{
+    std::lock_guard lock(g_vrMarkerMutex);
+
+    auto findResult = g_vrMarkerScenes.find(scene);
+    if (findResult == g_vrMarkerScenes.end())
+        return 0.0f;
+
+    // Moved since (or another scene in its place): no longer the marker.
+    uint32_t translation[2];
+    if (!IsVRFramingActive() || !GetCsdSceneTranslation(scene, translation) ||
+        translation[0] != findResult->second.translation[0] || translation[1] != findResult->second.translation[1])
+    {
+        g_vrMarkerScenes.erase(findResult);
+        return 0.0f;
+    }
+
+    ++g_vrMarkerStatistics.scenesRendered;
+    return findResult->second.scale;
+}
+
+VRMarkerStatistics TakeVRMarkerStatistics()
+{
+    std::lock_guard lock(g_vrMarkerMutex);
+
+    VRMarkerStatistics statistics = g_vrMarkerStatistics;
+    g_vrMarkerStatistics = {};
+    return statistics;
 }
 
 void CameraAspectRatioMidAsmHook(PPCRegister& r30, PPCRegister& r31)

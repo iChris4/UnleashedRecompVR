@@ -1054,6 +1054,16 @@ CONFIG_DEFINE_LOCALE(VRHudWidth)
     { ELanguage::Italian,  { "Dimensione interfaccia", "Regola la larghezza del pannello dell'interfaccia." } }
 };
 
+CONFIG_DEFINE_LOCALE(VRHudMarkerDepth)
+{
+    { ELanguage::English,  { "HUD Markers at Depth", "Show the markers the game places over objects at the objects' distance instead of on the HUD panel." } },
+    { ELanguage::Japanese, { "マーカーの[奥行:おくゆ]き", "オブジェクトに\u200B[付:つ]く\u200Bマーカーを\u200BHUDパネルではなく\u200Bオブジェクトの\u200B[距離:きょり]に\u200B[表示:ひょうじ]します" } },
+    { ELanguage::German,   { "Markierungen in Tiefe", "Zeigt die Markierungen, die das Spiel über Objekte setzt, in deren Entfernung statt auf der HUD-Tafel." } },
+    { ELanguage::French,   { "Marqueurs en profondeur", "Affiche les marqueurs que le jeu place sur les objets à leur distance plutôt que sur le panneau de l'interface." } },
+    { ELanguage::Spanish,  { "Marcadores en profundidad", "Muestra los marcadores que el juego coloca sobre los objetos a su distancia en lugar de en el panel de la interfaz." } },
+    { ELanguage::Italian,  { "Indicatori in profondità", "Mostra gli indicatori che il gioco pone sugli oggetti alla loro distanza invece che sul pannello dell'interfaccia." } }
+};
+
 CONFIG_DEFINE_LOCALE(VRScreenDistance)
 {
     { ELanguage::English,  { "Screen Distance", "Adjust how far away the floating screen for menus, loading screens, movies and cutscenes is placed." } },
