@@ -1179,6 +1179,12 @@ struct RenderCommand
         {
             uint32_t recordIndex;
         } vrReplayUpload;
+
+        struct
+        {
+            // VR: the frame just recorded drew a movie (see g_vrMovieFrame).
+            bool vrMovieFrame;
+        } beginCommandList;
     };
 };
 
@@ -1383,6 +1389,15 @@ static GuestShader* g_movieVertexShader;
 static GuestShader* g_moviePixelShader;
 static GuestVertexDeclaration* g_movieVertexDeclaration;
 
+// VR: movies go on the floating screen like cutscenes ([VR] VRCutsceneScreen).
+// The game thread notes the vertex shader it sets and whether the frame it
+// records draws a movie; Present hands that to the next frame's
+// BeginCommandList, which shows that frame on the floating screen (the movie's
+// first frame is still drawn on the HUD panel).
+static GuestShader* g_guestVertexShader;
+static bool g_guestFrameDrawsMovie;
+static bool g_vrMovieFrame;
+
 static bool g_vrViewsLatched;
 static VRViews g_vrViews;
 
@@ -1474,9 +1489,10 @@ struct VRDrawStatistics
     uint32_t moviesOnPanel;
 
     // Depth of field passes left without their effect, and frames of cutscenes
-    // shown on the floating screen.
+    // shown on the floating screen, those of movies among them.
     uint32_t depthOfFieldNeutralised;
     uint32_t cutsceneFrames;
+    uint32_t movieScreenFrames;
 
     // Draws, clears and copies of the shadow maps the right eye's pass skipped.
     uint32_t shadowWorkReused;
@@ -1851,13 +1867,18 @@ static void BeginVRFrame()
 
     // Cutscenes go on the floating screen as the game frames them ([VR]
     // VRCutsceneScreen): their cuts and camera moves are hard to watch around
-    // the head. With no views latched, nothing is drawn per eye.
-    bool vrCutscene = Config::VRCutsceneScreen && InspirePatches::s_sceneActive;
+    // the head. So do movies, also those played outside cutscenes (from the
+    // second frame drawing one, see g_vrMovieFrame). With no views latched,
+    // nothing is drawn per eye.
+    bool vrCutscene = Config::VRCutsceneScreen && (InspirePatches::s_sceneActive || g_vrMovieFrame);
 
     if (vrCutscene)
     {
         g_vrViewsLatched = true;
         ++g_vrStatistics.cutsceneFrames;
+
+        if (g_vrMovieFrame)
+            ++g_vrStatistics.movieScreenFrames;
     }
 
     // [VR] VRPerformanceTest: the feature tested is on every other second.
@@ -2256,8 +2277,9 @@ static void NoteVRUnhandled2D(GuestShader* shader, uint32_t stride, uint32_t pos
 //
 // Movies (the movie player's quad, which always covers exactly the screen, its
 // letterbox drawn black) go on the panel like a TV, also when drawn into a
-// target of the screen's size other than the back buffer: in cutscenes kept
-// around the player ([VR] VRCutsceneScreen off), the 3D scene stays around them.
+// target of the screen's size other than the back buffer, the 3D scene staying
+// around them. With [VR] VRCutsceneScreen on, that is only a movie's first
+// frame: the next ones go on the floating screen (g_vrMovieFrame).
 //
 // A float4 position gets the panel's perspective in its w. A float3 one (the
 // shader supplies w = 1, as FxFilterT does) gets the divided position, so its
@@ -2910,13 +2932,13 @@ static void LogVRStatistics()
     LOGFN("[VR] Last 5 s, 2D draws into the back buffer: on the panel {}, full screen {}, left in place {} (last: shader {:016X}, stride {}, position type {:X}, {}); "
         "movies on the panel {}. Boost passes neutralised {}, drawn within the panel {}. Bloom feedback replaced {} (persistence {:.3f}, history from its own target {}). "
         "Light shaft passes {} ({} with the light behind the eye; last at {:.3f}, {:.3f}, for the left eye {:.3f}, {:.3f}). "
-        "Depth of field passes neutralised {}. Cutscene frames on the screen {}. Shadow map work reused by the right eye {}.",
+        "Depth of field passes neutralised {}. Cutscene frames on the screen {} (movies {}). Shadow map work reused by the right eye {}.",
         s.twoDOnPanel, s.twoDFullScreen, s.twoDUnhandled, s.lastUnhandledShader, s.lastUnhandledStride,
         s.lastUnhandledPositionType, s.lastUnhandledReason != nullptr ? s.lastUnhandledReason : "-", s.moviesOnPanel,
         s.boostPassesNeutralised, s.boostPassesOnPanel,
         s.bloomFeedbackReplaced, s.lastBloomPersistence, s.bloomHistoryFromOwnTarget,
         s.lightShaftPasses, s.lightShaftsBehind, s.lastLightShaftGame[0], s.lastLightShaftGame[1],
-        s.lastLightShaftEye[0], s.lastLightShaftEye[1], s.depthOfFieldNeutralised, s.cutsceneFrames, s.shadowWorkReused);
+        s.lastLightShaftEye[0], s.lastLightShaftEye[1], s.depthOfFieldNeutralised, s.cutsceneFrames, s.movieScreenFrames, s.shadowWorkReused);
 
     if (s.timedFrames != 0)
     {
@@ -5866,6 +5888,8 @@ void Video::Present()
     CheckSwapChain();
 
     cmd.type = RenderCommandType::BeginCommandList;
+    cmd.beginCommandList.vrMovieFrame = g_guestFrameDrawsMovie;
+    g_guestFrameDrawsMovie = false;
     g_renderQueue.enqueue(cmd);
 
     // While the headset paces the frames, the desktop limiter would only add latency.
@@ -6284,6 +6308,7 @@ static void ProcExecuteCommandList(const RenderCommand& cmd)
 
 static void ProcBeginCommandList(const RenderCommand& cmd)
 {
+    g_vrMovieFrame = cmd.beginCommandList.vrMovieFrame;
     DestructTempResources();
     BeginCommandList();
 }
@@ -8804,6 +8829,9 @@ static void ProcDrawIndexedPrimitive(const RenderCommand& cmd)
 
 static void DrawPrimitiveUP(GuestDevice* device, uint32_t primitiveType, uint32_t primitiveCount, void* vertexStreamZeroData, uint32_t vertexStreamZeroStride)
 {
+    if (g_guestVertexShader != nullptr && g_guestVertexShader == g_movieVertexShader)
+        g_guestFrameDrawsMovie = true;
+
     LocalRenderCommandQueue queue;
     FlushRenderStateForMainThread(device, queue);
 
@@ -9348,6 +9376,8 @@ static GuestShader* CreateVertexShader(const be<uint32_t>* function)
 
 static void SetVertexShader(GuestDevice* device, GuestShader* shader)
 {
+    g_guestVertexShader = shader;
+
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetVertexShader;
     cmd.setVertexShader.shader = shader;
