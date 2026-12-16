@@ -2896,6 +2896,11 @@ float Video::SetVRHudMarkerScale(float scale)
     return previous;
 }
 
+bool Video::IsVRSinglePassSupported()
+{
+    return g_capabilities.vertexShaderLayerAndViewport;
+}
+
 static const char* GetVRFormatName(RenderFormat format)
 {
     switch (format)

@@ -26,6 +26,10 @@ struct Video
     // 0 for the panel itself). Returns the previous one.
     static float SetVRHudMarkerScale(float scale);
 
+    // VR: the device can draw both eyes at once ([VR] VRSinglePass, chosen when
+    // the device is created).
+    static bool IsVRSinglePassSupported();
+
     static inline uint32_t s_viewportWidth;
     static inline uint32_t s_viewportHeight;
 

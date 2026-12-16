@@ -1024,6 +1024,16 @@ CONFIG_DEFINE_LOCALE(VRRenderScale)
     { ELanguage::Italian,  { "Risoluzione del visore", "Regola la risoluzione con cui il gioco viene disegnato per ciascun occhio, rispetto a quella consigliata dal visore." } }
 };
 
+CONFIG_DEFINE_LOCALE(VRSinglePass)
+{
+    { ELanguage::English,  { "Single-Pass Stereo", "Draw both eyes at once instead of one after the other. This can be faster, depending on your graphics card.\n\nThis option will apply the next time the game starts." } },
+    { ELanguage::Japanese, { "シングルパス[描画:びょうが]", "[両目:りょうめ]を\u200B[順番:じゅんばん]にではなく\u200B[同時:どうじ]に\u200B[描画:びょうが]します\nグラフィックカードに\u200Bよっては\u200B[速:はや]く\u200Bなります\n\nこのオプションは\u200B[次回:じかい]の\u200B[起動:きどう]から\u200B[適用:てきよう]されます" } },
+    { ELanguage::German,   { "Single-Pass-Stereo", "Zeichnet beide Augen gleichzeitig statt nacheinander. Je nach Grafikkarte kann das schneller sein.\n\nDiese Option tritt beim nächsten Spielstart in Kraft." } },
+    { ELanguage::French,   { "Stéréo en une passe", "Dessine les deux yeux en même temps plutôt que l'un après l'autre. Cela peut être plus rapide selon votre carte graphique.\n\nCette option s'appliquera au prochain lancement du jeu." } },
+    { ELanguage::Spanish,  { "Estéreo en una pasada", "Dibuja los dos ojos a la vez en lugar de uno tras otro. Puede ser más rápido según tu tarjeta gráfica.\n\nEsta opción se aplicará la próxima vez que inicies el juego." } },
+    { ELanguage::Italian,  { "Stereo in un passaggio", "Disegna entrambi gli occhi insieme invece che uno dopo l'altro. Può essere più veloce, a seconda della scheda grafica.\n\nQuesta opzione verrà applicata al prossimo avvio del gioco." } }
+};
+
 CONFIG_DEFINE_LOCALE(VRWorldScale)
 {
     { ELanguage::English,  { "World Scale", "Adjust how large the world feels. Higher values make it look smaller." } },

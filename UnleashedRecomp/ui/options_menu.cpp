@@ -1313,6 +1313,7 @@ static void DrawConfigOptions()
             DrawConfigOption(rowCount++, yOffset, &Config::VRDepthOfField, true);
             DrawConfigOption(rowCount++, yOffset, &Config::VRBoostFilter, true);
             DrawConfigOption(rowCount++, yOffset, &Config::VRBloomPersistence, true);
+            DrawConfigOption(rowCount++, yOffset, &Config::VRSinglePass, Video::IsVRSinglePassSupported(), &Localise("Options_Desc_NotAvailableHardware"));
             break;
     }
 
