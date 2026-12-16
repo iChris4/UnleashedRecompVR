@@ -3,6 +3,7 @@
 #include <kernel/memory.h>
 #include <kernel/heap.h>
 #include <kernel/function.h>
+#include <os/profiler.h>
 #include "ppc_context.h"
 
 constexpr size_t PCR_SIZE = 0xAB0;
@@ -189,6 +190,8 @@ void GuestThread::SetLastError(uint32_t error)
 #ifdef _WIN32
 void GuestThread::SetThreadName(uint32_t threadId, const char* name)
 {
+    os::profiler::NameThread(threadId, name);
+
 #pragma pack(push,8)
     const DWORD MS_VC_EXCEPTION = 0x406D1388;
 

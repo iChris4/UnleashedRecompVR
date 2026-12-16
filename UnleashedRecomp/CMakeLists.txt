@@ -91,6 +91,7 @@ if (WIN32)
         "os/win32/logger_win32.cpp"
         "os/win32/media_win32.cpp"
         "os/win32/process_win32.cpp"
+        "os/win32/profiler_win32.cpp"
         "os/win32/user_win32.cpp"
         "os/win32/version_win32.cpp"
     )

@@ -35,6 +35,7 @@
 #include <xxHashMap.h>
 #include <os/logger.h>
 #include <os/process.h>
+#include <os/profiler.h>
 #include <xr/xr.h>
 #include <xr/xr_math.h>
 #include <bit>
@@ -1019,6 +1020,22 @@ enum class RenderCommandType
     // Only in the VR replay: re-issues an upload the left eye's pass made.
     VRReplayUpload,
 };
+
+// Commands the render thread ran, by type, since the VR log's last lines
+// (the replay's included); reported among a profile's samples (--profile).
+static uint32_t g_renderCommandCounts[size_t(RenderCommandType::VRReplayUpload) + 1];
+
+static const char* const g_renderCommandNames[] =
+{
+    "SetRenderState", "DestructResource", "UnlockTextureRect", "UnlockBuffer16", "UnlockBuffer32", "DrawImGui",
+    "ExecuteCommandList", "BeginCommandList", "StretchRect", "SetRenderTarget", "SetDepthStencilSurface",
+    "ExecutePendingStretchRectCommands", "Clear", "SetViewport", "SetTexture", "SetScissorRect", "SetSamplerState",
+    "SetBooleans", "SetVertexShaderConstants", "SetPixelShaderConstants", "AddPipeline", "DrawPrimitive",
+    "DrawIndexedPrimitive", "DrawPrimitiveUP", "SetVertexDeclaration", "SetVertexShader", "SetStreamSource",
+    "SetIndices", "SetPixelShader", "VRReplayUpload",
+};
+
+static_assert(std::size(g_renderCommandNames) == std::size(g_renderCommandCounts));
 
 struct RenderCommand
 {
@@ -3067,6 +3084,18 @@ static void LogVRStatistics()
         LOGFN("[VR] Last 5 s, constant uploads: {:.0f} per frame, {:.0f} KB per frame ({:.0f} bytes each).",
             s.constantUploads / n, double(s.constantUploadBytes) / 1024.0 / n,
             double(s.constantUploadBytes) / std::max(1u, s.constantUploads));
+
+        // --profile: these 5 seconds' figures among the samples.
+        std::string commands;
+        for (size_t i = 0; i < std::size(g_renderCommandCounts); i++)
+        {
+            if (g_renderCommandCounts[i] != 0)
+                commands += fmt::format(" {}={}", g_renderCommandNames[i], g_renderCommandCounts[i]);
+        }
+
+        os::profiler::Mark(fmt::format("frames={} cameraDraws={} uploads={} updateMs={:.2f} renderMs={:.2f} renderThreadBusyMs={:.2f} drawMs={:.2f} uploadMs={:.2f} gpuMs={:.2f}{}",
+            s.timedFrames, s.accepted, s.constantUploads, s.gameUpdateMs / n, s.gameRenderMs / n, s.renderThreadBusyMs / n, s.drawMs / n,
+            s.constantUploadMs / n, s.gpuFrameMs / n, commands));
     }
 
     if (s.constantUploadTestFrames[0] != 0 && s.constantUploadTestFrames[1] != 0)
@@ -3212,6 +3241,7 @@ static void LogVRStatistics()
     LogVRSurfaceUses();
 
     g_vrStatistics = {};
+    memset(g_renderCommandCounts, 0, sizeof(g_renderCommandCounts));
 }
 
 // The camera as the eye of the current pass sees it.
@@ -9773,6 +9803,8 @@ static void ProcSetPixelShader(const RenderCommand& cmd)
 
 static void ProcessRenderCommand(const RenderCommand& cmd)
 {
+    ++g_renderCommandCounts[size_t(cmd.type) < std::size(g_renderCommandCounts) ? size_t(cmd.type) : 0];
+
     // Recorded before running, so a command that ends the recording (ExecuteCommandList) or
     // records an upload of its own (the unlocks) keeps the recording in stream order.
     if (g_vrRecording)

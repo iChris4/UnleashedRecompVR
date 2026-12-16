@@ -22,6 +22,7 @@
 #include <install/update_checker.h>
 #include <os/logger.h>
 #include <os/process.h>
+#include <os/profiler.h>
 #include <os/registry.h>
 #include <ui/game_window.h>
 #include <ui/installer_wizard.h>
@@ -220,6 +221,10 @@ static LONG WINAPI LogCrashException(EXCEPTION_POINTERS* exception)
 {
     const EXCEPTION_RECORD* record = exception->ExceptionRecord;
 
+    // The profiler handles its own faults while it reads another thread's stack.
+    if (os::profiler::IsReadingStack())
+        return EXCEPTION_CONTINUE_SEARCH;
+
     switch (record->ExceptionCode)
     {
     case EXCEPTION_ACCESS_VIOLATION:
@@ -300,6 +305,7 @@ int main(int argc, char *argv[])
     bool forceInstallationCheck = false;
     bool graphicsApiRetry = false;
     bool enableVR = false;
+    bool profile = false;
     const char *sdlVideoDriver = nullptr;
 
     for (uint32_t i = 1; i < argc; i++)
@@ -310,6 +316,7 @@ int main(int argc, char *argv[])
         forceInstallationCheck = forceInstallationCheck || (strcmp(argv[i], "--install-check") == 0);
         graphicsApiRetry = graphicsApiRetry || (strcmp(argv[i], "--graphics-api-retry") == 0);
         enableVR = enableVR || (strcmp(argv[i], "--vr") == 0);
+        profile = profile || (strcmp(argv[i], "--profile") == 0);
 
         if (strcmp(argv[i], "--sdl-video-driver") == 0)
         {
@@ -328,6 +335,17 @@ int main(int argc, char *argv[])
     }
 
     Config::Load();
+
+    if (profile)
+    {
+        os::profiler::NameThread(GuestThread::GetCurrentThreadId(), "Main Thread");
+        // A file per run, named after the time it starts at.
+        std::time_t now = std::time(nullptr);
+        char name[64] = "profile.bin";
+        std::strftime(name, sizeof(name), "profile_%Y%m%d_%H%M%S.bin", std::localtime(&now));
+
+        os::profiler::Start(os::process::GetWorkingDirectory() / name);
+    }
 
     VR::s_requested = enableVR || Config::VREnabled;
 
