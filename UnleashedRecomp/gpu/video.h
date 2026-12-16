@@ -360,6 +360,10 @@ struct GuestShader : GuestResource
     // table (all of them when it has none, as for the host's own shaders): the
     // only ones uploaded for it ([VR] VRPartialConstantUploads).
     uint64_t vrConstantMask[4] = { ~0ull, ~0ull, ~0ull, ~0ull };
+
+    // VR: the 64-byte lines (4 registers each) holding those registers, the
+    // unit constants are uploaded in.
+    uint64_t vrConstantLines = ~0ull;
 #ifdef UNLEASHED_RECOMP_D3D12
     std::vector<ComPtr<IDxcBlob>> shaderBlobs;
     ComPtr<IDxcBlobEncoding> libraryBlob;

@@ -435,8 +435,9 @@ static double g_gpuSegmentMs[GPU_SEGMENT_KIND_COUNT];
 static uint32_t g_gpuSegmentFrames;
 static uint64_t g_gpuSegmentTotal;
 
-// [VR] VRPerformanceTest: 1 turns the hidden area mask, 2 foveated rendering, on
-// and off every other second; the frames' GPU segments are then added up apart
+// [VR] VRPerformanceTest: 1 turns the hidden area mask, 2 foveated rendering, 3
+// constant uploads by whole lines (UseVRConstantLineUploads), on and off every
+// other second; the frames' GPU segments are then added up apart
 // (state 1 on, 0 off, -1 no test) for the VR log to compare.
 static int8_t g_gpuSegmentTestStates[NUM_FRAMES] = { -1, -1 };
 static double g_gpuSegmentTestMs[2][GPU_SEGMENT_KIND_COUNT];
@@ -623,13 +624,16 @@ struct UploadAllocator
     uint32_t index = 0;
     uint32_t offset = 0;
 
-    UploadAllocation allocate(uint32_t size, uint32_t alignment)
+    // `reach`: how far from its start the GPU may read an allocation (at least
+    // its size), which stays within the buffer.
+    UploadAllocation allocate(uint32_t size, uint32_t alignment, uint32_t reach = 0)
     {
-        assert(size <= UploadBuffer::SIZE);
+        reach = std::max(reach, size);
+        assert(reach <= UploadBuffer::SIZE);
 
         offset = (offset + alignment - 1) & ~(alignment - 1);
 
-        if (offset + size > UploadBuffer::SIZE)
+        if (offset + reach > UploadBuffer::SIZE)
         {
             ++index;
             offset = 0;
@@ -1263,6 +1267,25 @@ static const uint64_t* GetVRConstantMask(const GuestShader* shader)
     return (g_vrPartialConstantUploads && shader != nullptr) ? shader->vrConstantMask : VR_ALL_CONSTANTS;
 }
 
+static uint64_t GetVRConstantLines(const GuestShader* shader)
+{
+    return (g_vrPartialConstantUploads && shader != nullptr) ? shader->vrConstantLines : ~0ull;
+}
+
+// Constants are uploaded in whole 64-byte lines built in cached memory, the
+// eye's patches applied there, rather than register by register into upload
+// memory and patched in place: that memory is write-combined, and lines
+// written in part, or again once flushed, reach the GPU's memory piecemeal.
+// Allocations end at the last line written. Only with partial uploads: whole
+// blocks are written in order anyway. [VR] VRPerformanceTest 3 switches back
+// to the register uploads every other second (state 0).
+static int8_t g_vrConstantUploadTestState = -1;
+
+static bool UseVRConstantLineUploads()
+{
+    return g_vrPartialConstantUploads && g_vrConstantUploadTestState != 0;
+}
+
 static bool IsVRConstantSubset(const uint64_t* mask, const uint64_t* uploaded)
 {
     return ((mask[0] & ~uploaded[0]) | (mask[1] & ~uploaded[1]) | (mask[2] & ~uploaded[2]) | (mask[3] & ~uploaded[3])) == 0;
@@ -1594,6 +1617,16 @@ struct VRDrawStatistics
 
     uint32_t timedFrames;
     double constantUploadMs;
+
+    // Constant uploads: their count and the bytes written to upload memory,
+    // and while [VR] VRPerformanceTest 3 runs, the frames, time, uploads and
+    // bytes of each state (1 whole lines, 0 registers).
+    uint32_t constantUploads;
+    uint64_t constantUploadBytes;
+    uint32_t constantUploadTestFrames[2];
+    double constantUploadTestMs[2];
+    uint32_t constantUploadTestCount[2];
+    uint64_t constantUploadTestBytes[2];
     double gameFrameMs;
     double gameFrameMaxMs;
     double gameUpdateMs;
@@ -1913,8 +1946,12 @@ static void BeginVRFrame()
     // [VR] VRPerformanceTest: the feature tested is on every other second.
     int32_t performanceTest = Config::VRPerformanceTest;
     bool testOn = (std::chrono::steady_clock::now().time_since_epoch() / std::chrono::seconds(1)) % 2 == 0;
-    bool testing = (performanceTest == 1 || performanceTest == 2) && g_vrLastFrameImmersive && !vrCutscene;
+    bool testing = performanceTest >= 1 && performanceTest <= 3 && g_vrLastFrameImmersive && !vrCutscene;
     g_gpuSegmentTestStates[g_frame] = testing ? int8_t(testOn ? 1 : 0) : int8_t(-1);
+    g_vrConstantUploadTestState = (testing && performanceTest == 3) ? int8_t(testOn ? 1 : 0) : int8_t(-1);
+
+    if (g_vrConstantUploadTestState >= 0)
+        ++g_vrStatistics.constantUploadTestFrames[g_vrConstantUploadTestState];
 
     g_vrHiddenAreaFrame = Config::VRHiddenAreaMask && g_vrLastFrameImmersive && !vrCutscene && (performanceTest != 1 || testOn);
 
@@ -3026,6 +3063,26 @@ static void LogVRStatistics()
             s.headsetWaitMs / n, s.renderThreadWaitMs / n, s.gpuFenceWaitMs / n,
             s.frameSpanMs / n, s.frameSpanMaxMs, s.renderThreadBusyMs / n, s.renderThreadBusyMaxMs, s.drawMs / n, s.constantUploadMs / n,
             s.gpuFrameMs / n, s.gpuFrameMaxMs, s.renderThreadPipelines, s.renderThreadPipelineMs);
+
+        LOGFN("[VR] Last 5 s, constant uploads: {:.0f} per frame, {:.0f} KB per frame ({:.0f} bytes each).",
+            s.constantUploads / n, double(s.constantUploadBytes) / 1024.0 / n,
+            double(s.constantUploadBytes) / std::max(1u, s.constantUploads));
+    }
+
+    if (s.constantUploadTestFrames[0] != 0 && s.constantUploadTestFrames[1] != 0)
+    {
+        auto describe = [&](uint32_t state)
+            {
+                double n = double(s.constantUploadTestFrames[state]);
+                uint32_t uploads = std::max(1u, s.constantUploadTestCount[state]);
+
+                return fmt::format("{:.2f} ms per frame, {:.2f} us per upload, {:.0f} KB per frame ({} frames)",
+                    s.constantUploadTestMs[state] / n, s.constantUploadTestMs[state] * 1000.0 / uploads,
+                    double(s.constantUploadTestBytes[state]) / 1024.0 / n, s.constantUploadTestFrames[state]);
+            };
+
+        LOGFN("[VR] Last 5 s, performance test of constant uploads by whole lines: on: {}; off (register by register): {}.",
+            describe(1), describe(0));
     }
 
     if (s.foveatedDraws != 0)
@@ -3077,8 +3134,14 @@ static void LogVRStatistics()
                         testMs[state][GPU_SEGMENT_SCENE] / n, testMs[state][GPU_SEGMENT_FLAT] / n, total / n, testFrames[state]);
                 };
 
-            LOGFN("[VR] Last 5 s, performance test of {}: on: {}; off: {}.",
-                Config::VRPerformanceTest == 1 ? "the hidden area mask" : "foveated rendering", describe(1), describe(0));
+            const char* feature = "foveated rendering";
+
+            if (Config::VRPerformanceTest == 1)
+                feature = "the hidden area mask";
+            else if (Config::VRPerformanceTest == 3)
+                feature = "constant uploads by whole lines";
+
+            LOGFN("[VR] Last 5 s, performance test of {}: on: {}; off: {}.", feature, describe(1), describe(0));
         }
 
         if (segmentFrames != 0)
@@ -8338,16 +8401,18 @@ static void UploadSharedConstants()
 }
 
 // Uploads shader constants (byte-swapped), once or, for constants rewritten per
-// eye in single-pass stereo, once per eye: the registers of the mask, the others
-// left as they are (the shader does not read them). Upload memory is only
-// written: reading it back is very slow (write-combined, uncached).
-template<size_t N>
-static UploadAllocation UploadShaderConstants(const uint32_t (&constants)[N], uint32_t blockCount, const uint64_t* registerMask)
+// eye in single-pass stereo, once per eye, `patch` rewriting each block (its
+// constants, its index): the registers of the mask, the others left as they are
+// (the shader does not read them). Upload memory is only written: reading it
+// back is very slow (write-combined, uncached).
+template<size_t N, typename TPatch>
+static UploadAllocation UploadShaderConstants(const uint32_t (&constants)[N], uint32_t blockCount, const uint64_t* registerMask, const TPatch& patch)
 {
     constexpr size_t RegisterCount = N / 4;
 
     auto allocation = g_uploadAllocators[g_frame].allocate(sizeof(constants) * blockCount, 0x100);
     auto blockMemory = reinterpret_cast<uint32_t*>(allocation.memory);
+    uint64_t bytes = 0;
 
     for (uint32_t block = 0; block < blockCount; block++, blockMemory += N)
     {
@@ -8371,10 +8436,65 @@ static UploadAllocation UploadShaderConstants(const uint32_t (&constants)[N], ui
             for (size_t i = first * 4; i < last * 4; i++)
                 blockMemory[i] = ByteSwap(constants[i]);
 
+            bytes += (last - first) * 16;
             first = last;
+        }
+
+        patch(reinterpret_cast<float*>(blockMemory), block);
+    }
+
+    ++g_vrStatistics.constantUploads;
+    g_vrStatistics.constantUploadBytes += bytes;
+    return allocation;
+}
+
+// The line uploads (see UseVRConstantLineUploads): each block is built in
+// cached memory from the lines holding the mask's registers and patched there,
+// then copied out whole, line after line. The allocation ends at the last line
+// (a second block starts a whole block after the first, where the shaders read
+// it) but the GPU may read up to the block's end, so that stays in the buffer.
+alignas(64) static uint32_t g_vrConstantStaging[1024];
+
+template<size_t N, typename TPatch>
+static UploadAllocation UploadShaderConstantLines(const uint32_t (&constants)[N], uint32_t blockCount, uint64_t lines, const TPatch& patch)
+{
+    constexpr size_t LineCount = N / 16;
+    static_assert(N % 16 == 0 && LineCount <= 64 && N <= std::size(g_vrConstantStaging));
+
+    if constexpr (LineCount < 64)
+        lines &= (1ull << LineCount) - 1;
+
+    // A shader without constants still gets a line to point at.
+    if (lines == 0)
+        lines = 1;
+
+    uint32_t used = (64 - std::countl_zero(lines)) * 64;
+    auto allocation = g_uploadAllocators[g_frame].allocate(uint32_t((blockCount - 1) * sizeof(constants) + used), 0x100,
+        uint32_t(blockCount * sizeof(constants)));
+
+    for (uint32_t block = 0; block < blockCount; block++)
+    {
+        for (uint64_t rest = lines; rest != 0; rest &= rest - 1)
+        {
+            size_t first = size_t(std::countr_zero(rest)) * 16;
+
+            for (size_t i = first; i < first + 16; i++)
+                g_vrConstantStaging[i] = ByteSwap(constants[i]);
+        }
+
+        patch(reinterpret_cast<float*>(g_vrConstantStaging), block);
+
+        uint8_t* destination = allocation.memory + block * sizeof(constants);
+
+        for (uint64_t rest = lines; rest != 0; rest &= rest - 1)
+        {
+            size_t line = size_t(std::countr_zero(rest));
+            memcpy(destination + line * 64, g_vrConstantStaging + line * 16, 64);
         }
     }
 
+    ++g_vrStatistics.constantUploads;
+    g_vrStatistics.constantUploadBytes += uint64_t(std::popcount(lines)) * 64 * blockCount;
     return allocation;
 }
 
@@ -8670,20 +8790,25 @@ static void FlushRenderStateForRenderThread()
             vrPatch[i] = ComputeVRCameraPatch(vrCameraPatches[i], vrFirstEye + i);
     }
 
+    bool vrLineUploads = UseVRConstantLineUploads();
+    uint32_t vrUploadsBefore = g_vrStatistics.constantUploads;
+    uint64_t vrUploadBytesBefore = g_vrStatistics.constantUploadBytes;
+
     if (g_dirtyStates.vertexShaderConstants)
     {
-        auto vertexShaderConstants = UploadShaderConstants(g_vertexShaderConstants, vrVertexBlocks, vertexConstantMask);
+        auto patchVertexConstants = [&](float* constants, uint32_t i)
+            {
+                if (vrPatch[i])
+                    PatchVRVertexShaderConstants(constants, vrCameraPatches[i]);
+                else if (vrDrawKind == VRDrawKind::Reflection)
+                    PatchVRReflectionProjection(constants, vrFirstEye + i);
+            };
+
+        auto vertexShaderConstants = vrLineUploads ?
+            UploadShaderConstantLines(g_vertexShaderConstants, vrVertexBlocks, GetVRConstantLines(g_pipelineState.vertexShader), patchVertexConstants) :
+            UploadShaderConstants(g_vertexShaderConstants, vrVertexBlocks, vertexConstantMask, patchVertexConstants);
+
         memcpy(g_vrUploadedVertexConstants, vertexConstantMask, sizeof(g_vrUploadedVertexConstants));
-
-        for (uint32_t i = 0; i < vrVertexBlocks; i++)
-        {
-            float* constants = reinterpret_cast<float*>(vertexShaderConstants.memory) + i * std::size(g_vertexShaderConstants);
-
-            if (vrPatch[i])
-                PatchVRVertexShaderConstants(constants, vrCameraPatches[i]);
-            else if (vrDrawKind == VRDrawKind::Reflection)
-                PatchVRReflectionProjection(constants, vrFirstEye + i);
-        }
 
         if (vrVertexBlocks > 1)
             ++g_vrStatistics.perEyeVertexConstants;
@@ -8693,37 +8818,39 @@ static void FlushRenderStateForRenderThread()
 
     if (g_dirtyStates.pixelShaderConstants)
     {
-        auto pixelShaderConstants = UploadShaderConstants(g_pixelShaderConstants, vrPixelBlocks, pixelConstantMask);
-        memcpy(g_vrUploadedPixelConstants, pixelConstantMask, sizeof(g_vrUploadedPixelConstants));
-
-        for (uint32_t i = 0; i < vrPixelBlocks; i++)
-        {
-            float* constants = reinterpret_cast<float*>(pixelShaderConstants.memory) + i * std::size(g_pixelShaderConstants);
-            bool count = (g_vrPass == 0 && i == 0);
-
-            if (vrPatch[i] && vrPixelPatchShader != nullptr)
-                PatchVRPixelShaderConstants(constants, vrCameraPatches[i]);
-
-            if (vrNeutraliseBoost)
-                NeutraliseVRBoostPass(constants, count);
-
-            if (vrPlaceBoostOnPanel)
+        auto patchPixelConstants = [&](float* constants, uint32_t i)
             {
-                if (PlaceVRBoostPassOnPanel(constants, vrFirstEye + i))
-                    g_vrStatistics.boostPassesOnPanel += count ? 1 : 0;
-                else
-                    NeutraliseVRBoostPass(constants, false);
-            }
+                bool count = (g_vrPass == 0 && i == 0);
 
-            if (vrReplaceBloomFeedback)
-                ReplaceVRBloomFeedbackWeight(constants);
+                if (vrPatch[i] && vrPixelPatchShader != nullptr)
+                    PatchVRPixelShaderConstants(constants, vrCameraPatches[i]);
 
-            if (vrPatchLightShafts)
-                PatchVRLightShafts(constants, vrFirstEye + i, count);
+                if (vrNeutraliseBoost)
+                    NeutraliseVRBoostPass(constants, count);
 
-            if (vrNeutraliseDepthOfField)
-                NeutraliseVRDepthOfField(constants, count);
-        }
+                if (vrPlaceBoostOnPanel)
+                {
+                    if (PlaceVRBoostPassOnPanel(constants, vrFirstEye + i))
+                        g_vrStatistics.boostPassesOnPanel += count ? 1 : 0;
+                    else
+                        NeutraliseVRBoostPass(constants, false);
+                }
+
+                if (vrReplaceBloomFeedback)
+                    ReplaceVRBloomFeedbackWeight(constants);
+
+                if (vrPatchLightShafts)
+                    PatchVRLightShafts(constants, vrFirstEye + i, count);
+
+                if (vrNeutraliseDepthOfField)
+                    NeutraliseVRDepthOfField(constants, count);
+            };
+
+        auto pixelShaderConstants = vrLineUploads ?
+            UploadShaderConstantLines(g_pixelShaderConstants, vrPixelBlocks, GetVRConstantLines(g_pipelineState.pixelShader), patchPixelConstants) :
+            UploadShaderConstants(g_pixelShaderConstants, vrPixelBlocks, pixelConstantMask, patchPixelConstants);
+
+        memcpy(g_vrUploadedPixelConstants, pixelConstantMask, sizeof(g_vrUploadedPixelConstants));
 
         if (vrPixelBlocks > 1)
             ++g_vrStatistics.perEyePixelConstants;
@@ -8731,7 +8858,16 @@ static void FlushRenderStateForRenderThread()
         SetRootDescriptor(pixelShaderConstants, 1);
     }
 
-    g_vrStatistics.constantUploadMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vrUploadStart).count();
+    double vrUploadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vrUploadStart).count();
+    g_vrStatistics.constantUploadMs += vrUploadMs;
+
+    if (g_vrConstantUploadTestState >= 0)
+    {
+        VRDrawStatistics& s = g_vrStatistics;
+        s.constantUploadTestMs[g_vrConstantUploadTestState] += vrUploadMs;
+        s.constantUploadTestCount[g_vrConstantUploadTestState] += s.constantUploads - vrUploadsBefore;
+        s.constantUploadTestBytes[g_vrConstantUploadTestState] += s.constantUploadBytes - vrUploadBytesBefore;
+    }
 
     if (g_dirtyStates.sharedConstants)
         UploadSharedConstants();
@@ -9409,6 +9545,14 @@ static void FindVRCameraConstants(GuestShader* shader, const be<uint32_t>* funct
         {
             shader->vrEyeDirectionRegister = registerIndex;
         }
+    }
+
+    shader->vrConstantLines = 0;
+
+    for (uint32_t line = 0; line < 64; line++)
+    {
+        if ((shader->vrConstantMask[line / 16] >> ((line % 16) * 4)) & 0xF)
+            shader->vrConstantLines |= 1ull << line;
     }
 }
 
