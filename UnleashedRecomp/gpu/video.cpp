@@ -36,6 +36,15 @@
 #include <os/logger.h>
 #include <os/process.h>
 #include <os/profiler.h>
+
+#if defined(_M_X64) || defined(__x86_64__)
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+#endif
+
 #include <xr/xr.h>
 #include <xr/xr_math.h>
 #include <bit>
@@ -1124,18 +1133,20 @@ struct RenderCommand
             uint32_t booleans;
         } setBooleans;
 
+        // The registers the game changed, in lines of four (64 bytes): a bit
+        // per line as in the guest's dirty flags (the most significant bit is
+        // the first line), and those lines one after the other, already
+        // little-endian (see PackGuestConstantLines).
         struct
         {
             uint8_t* memory;
-            uint32_t index;
-            uint32_t size;
-        } setVertexShaderConstants;  
-        
+            uint64_t lines;
+        } setVertexShaderConstants;
+
         struct
         {
             uint8_t* memory;
-            uint32_t index;
-            uint32_t size;
+            uint64_t lines;
         } setPixelShaderConstants;
 
         struct
@@ -1633,7 +1644,7 @@ struct VRDrawStatistics
     float hiddenAreaShare;
 
     uint32_t timedFrames;
-    double constantUploadMs;
+    uint64_t constantUploadTicks; // Of the timed draws (see VRDrawTimer).
 
     // Constant uploads: their count and the bytes written to upload memory,
     // and while [VR] VRPerformanceTest 3 runs, the frames, time, uploads and
@@ -1641,7 +1652,7 @@ struct VRDrawStatistics
     uint32_t constantUploads;
     uint64_t constantUploadBytes;
     uint32_t constantUploadTestFrames[2];
-    double constantUploadTestMs[2];
+    uint64_t constantUploadTestTicks[2];
     uint32_t constantUploadTestCount[2];
     uint64_t constantUploadTestBytes[2];
     double gameFrameMs;
@@ -1656,7 +1667,7 @@ struct VRDrawStatistics
     double frameSpanMaxMs;
     double renderThreadBusyMs;
     double renderThreadBusyMaxMs;
-    double drawMs;
+    uint64_t drawTicks; // Of the timed draws.
     double gpuFrameMs;
     double gpuFrameMaxMs;
     uint32_t renderThreadPipelines;
@@ -1727,16 +1738,51 @@ static std::vector<std::unique_ptr<RenderTexture>> g_vrRetiredFoveationImages[NU
 static bool g_vrFoveationFrame;
 static bool g_vrEyesValid;
 
-// The render thread's time processing commands since the frame's output, and
-// the start of the batch of commands it is processing (see g_renderThread).
-static double g_renderThreadBusyMs;
-static std::chrono::steady_clock::time_point g_renderThreadBatchStart;
+// A clock for timing many short spans on the render thread: the processor's
+// time stamp counter where there is one, which takes a few nanoseconds to read
+// (the steady clock takes twenty or more, several percent of the render
+// thread's time when read around every draw). GetTimerTickMs converts its ticks.
+static uint64_t GetTimerTicks()
+{
+#if defined(_M_X64) || defined(__x86_64__)
+    return __rdtsc();
+#else
+    return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
 
-// Adds the time a draw takes on the render thread to the statistics.
+static const uint64_t g_timerTicksStart = GetTimerTicks();
+static const std::chrono::steady_clock::time_point g_timerClockStart = std::chrono::steady_clock::now();
+
+// Milliseconds per tick, measured since the game started.
+static double GetTimerTickMs()
+{
+    uint64_t ticks = GetTimerTicks() - g_timerTicksStart;
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_timerClockStart).count();
+    return ticks != 0 ? ms / double(ticks) : 0.0;
+}
+
+// The render thread's time processing commands since the frame's output, and
+// the start of the batch of commands it is processing (see g_renderThread), in
+// timer ticks.
+static uint64_t g_renderThreadBusyTicks;
+static uint64_t g_renderThreadBatchStart;
+
+// Adds the time a draw takes on the render thread to the statistics. One draw
+// in VR_TIMED_DRAW_INTERVAL, picked at random, is timed and stands for them
+// all; g_vrDrawTimed tells the draw's own parts (its constant uploads) whether
+// to time themselves.
+constexpr uint32_t VR_TIMED_DRAW_INTERVAL = 16;
+
+static bool g_vrDrawTimed;
+static uint32_t g_vrDrawTimerRandom = 0x9E3779B9;
+
 struct VRDrawTimer
 {
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    uint64_t start = 0;
+    bool timed = false;
 
+    VRDrawTimer();
     ~VRDrawTimer();
 };
 
@@ -1817,6 +1863,14 @@ static ankerl::unordered_dense::map<const GuestSurface*, VRSurfaceUse> g_vrSurfa
 static uint32_t g_vrSurfaceFrame;
 static uint32_t g_vrSurfaceCount;
 
+// [VR] VRSurfaceLog: the "[VR] Surface #N" lines. Off, nothing is noted: the
+// look-ups for every draw's targets and textures took 3% of the render
+// thread's time.
+static bool IsVRSurfaceLogOn()
+{
+    return Config::VRSurfaceLog;
+}
+
 static VRSurfaceUse& NoteVRSurface(const GuestSurface* surface)
 {
     auto [it, inserted] = g_vrSurfaceUses.try_emplace(surface);
@@ -1846,6 +1900,9 @@ static VRSurfaceUse& NoteVRSurface(const GuestSurface* surface)
 
 static void NoteVRSurfaceClear(const GuestSurface* renderTarget, const GuestSurface* depthStencil, uint32_t flags)
 {
+    if (!IsVRSurfaceLogOn())
+        return;
+
     if (renderTarget != nullptr && (flags & D3DCLEAR_TARGET) != 0)
         ++NoteVRSurface(renderTarget).clears;
 
@@ -1855,7 +1912,7 @@ static void NoteVRSurfaceClear(const GuestSurface* renderTarget, const GuestSurf
 
 static void NoteVRSurfaceResolve(const GuestSurface* surface, const GuestTexture* texture)
 {
-    if (surface == nullptr)
+    if (surface == nullptr || !IsVRSurfaceLogOn())
         return;
 
     VRSurfaceUse& use = NoteVRSurface(surface);
@@ -1905,17 +1962,17 @@ static void RecordVRUpload(const VRUploadRecord& record)
     g_vrRecordedCommands.push_back(cmd);
 }
 
-static float LoadGuestConstant(const uint32_t* constants, size_t index)
+// Reads the render thread's copy of the shader registers (g_vertexShaderConstants,
+// g_pixelShaderConstants), which the game thread byte-swaps on the way.
+static float LoadShaderConstant(const uint32_t* constants, size_t index)
 {
-    return std::bit_cast<float>(ByteSwap(constants[index]));
+    return std::bit_cast<float>(constants[index]);
 }
 
-static XrMatrix LoadGuestMatrix(const uint32_t* constants, size_t firstRegister)
+static XrMatrix LoadShaderMatrix(const uint32_t* constants, size_t firstRegister)
 {
     XrMatrix matrix;
-    for (size_t i = 0; i < 16; i++)
-        matrix.m[i] = LoadGuestConstant(constants, firstRegister * 4 + i);
-
+    memcpy(matrix.m, constants + firstRegister * 4, sizeof(matrix.m));
     return matrix;
 }
 
@@ -2523,8 +2580,8 @@ static bool PlaceVR2DPrimitiveOnPanel(const uint8_t* vertices, uint8_t* uploaded
 // of the viewport size the CSD vertex shader divides by (register c180).
 static bool CoversVRHudCanvas(const uint8_t* vertices, uint32_t size, uint32_t stride)
 {
-    float canvasWidth = LoadGuestConstant(g_vertexShaderConstants, 180 * 4 + 0);
-    float canvasHeight = LoadGuestConstant(g_vertexShaderConstants, 180 * 4 + 1);
+    float canvasWidth = LoadShaderConstant(g_vertexShaderConstants, 180 * 4 + 0);
+    float canvasHeight = LoadShaderConstant(g_vertexShaderConstants, 180 * 4 + 1);
     if (stride < 8 || size < stride || canvasWidth <= 0.0f || canvasHeight <= 0.0f)
         return false;
 
@@ -2648,16 +2705,59 @@ static bool DecomposeVRReflection(const XrMatrix& worldToClip, VRReflection& ref
     return true;
 }
 
-// World to clip of the current draw, from its vertex shader's view and projection.
-static bool GetVRWorldToClip(const GuestShader* vertexShader, XrMatrix& view, XrMatrix& projection, XrMatrix& worldToClip)
+// The current draw's camera (its vertex shader's view and projection) taken
+// apart as a reflection's, and the projection written for each eye from it
+// (PatchVRReflectionProjection). Kept while the registers hold the same values
+// and the headset's views are the same: the draws of a pass share their camera,
+// and working this out for every draw into the reflection map (three times
+// over, with the shadow maps' draws once) took a fifth of the render thread's
+// time.
+struct VRReflectionCamera
+{
+    bool valid;
+    uint32_t projectionRegisters[16];
+    uint32_t viewRegisters[16];
+
+    XrMatrix view;
+    XrMatrix projection;
+    bool decomposed;
+    VRReflection reflection;
+
+    bool eyeValid[2];
+    bool eyeResult[2];
+    uint32_t eyeGeneration[2];
+    XrMatrix eyeProjection[2];
+};
+
+static VRReflectionCamera g_vrReflectionCamera;
+
+// Null when the vertex shader does not read a camera's view and projection.
+static VRReflectionCamera* GetVRReflectionCamera(const GuestShader* vertexShader)
 {
     if (vertexShader == nullptr || vertexShader->vrProjectionRegister < 0 || vertexShader->vrViewRegister < 0 || vertexShader->vrViewRegisterCount != 4)
-        return false;
+        return nullptr;
 
-    view = LoadGuestMatrix(g_vertexShaderConstants, vertexShader->vrViewRegister);
-    projection = LoadGuestMatrix(g_vertexShaderConstants, vertexShader->vrProjectionRegister);
-    worldToClip = XrMatrixMultiply(view, projection);
-    return true;
+    VRReflectionCamera& camera = g_vrReflectionCamera;
+    const uint32_t* projection = g_vertexShaderConstants + vertexShader->vrProjectionRegister * 4;
+    const uint32_t* view = g_vertexShaderConstants + vertexShader->vrViewRegister * 4;
+
+    if (!camera.valid ||
+        memcmp(camera.projectionRegisters, projection, sizeof(camera.projectionRegisters)) != 0 ||
+        memcmp(camera.viewRegisters, view, sizeof(camera.viewRegisters)) != 0)
+    {
+        camera.valid = true;
+        memcpy(camera.projectionRegisters, projection, sizeof(camera.projectionRegisters));
+        memcpy(camera.viewRegisters, view, sizeof(camera.viewRegisters));
+
+        camera.view = LoadShaderMatrix(g_vertexShaderConstants, vertexShader->vrViewRegister);
+        camera.projection = LoadShaderMatrix(g_vertexShaderConstants, vertexShader->vrProjectionRegister);
+        camera.reflection = {};
+        camera.decomposed = DecomposeVRReflection(XrMatrixMultiply(camera.view, camera.projection), camera.reflection);
+        camera.eyeValid[0] = false;
+        camera.eyeValid[1] = false;
+    }
+
+    return &camera;
 }
 
 static void CountVRReflection(const VRReflection& reflection)
@@ -2677,10 +2777,9 @@ static void CountVRReflection(const VRReflection& reflection)
 // and view registers (c0, c4) when the shader declares neither.
 static VRDrawKind GetVRReflectionMapDrawKind(GuestShader* vertexShader, bool leftEye)
 {
-    XrMatrix view{}, projection{}, worldToClip{};
-    VRReflection reflection{};
-    bool hasCamera = GetVRWorldToClip(vertexShader, view, projection, worldToClip);
-    bool decomposed = hasCamera && DecomposeVRReflection(worldToClip, reflection);
+    const VRReflectionCamera* camera = GetVRReflectionCamera(vertexShader);
+    bool hasCamera = camera != nullptr;
+    bool decomposed = hasCamera && camera->decomposed;
 
     if (leftEye)
     {
@@ -2694,18 +2793,15 @@ static VRDrawKind GetVRReflectionMapDrawKind(GuestShader* vertexShader, bool lef
 
         if (!s.reflectionSampleTaken)
         {
-            if (!hasCamera)
-            {
-                projection = LoadGuestMatrix(g_vertexShaderConstants, 0);
-                view = LoadGuestMatrix(g_vertexShaderConstants, 4);
-            }
+            XrMatrix projection = hasCamera ? camera->projection : LoadShaderMatrix(g_vertexShaderConstants, 0);
+            XrMatrix view = hasCamera ? camera->view : LoadShaderMatrix(g_vertexShaderConstants, 4);
 
             s.reflectionSampleTaken = true;
             s.reflectionSampleDecomposed = decomposed;
             s.reflectionSampleShader = (vertexShader != nullptr && vertexShader->shaderCacheEntry != nullptr) ? vertexShader->shaderCacheEntry->hash : 0;
             memcpy(s.reflectionSampleProjection, projection.m, sizeof(projection.m));
             memcpy(s.reflectionSampleView, view.m, sizeof(view.m));
-            s.reflectionSample = reflection;
+            s.reflectionSample = hasCamera ? camera->reflection : VRReflection{};
         }
     }
 
@@ -2718,7 +2814,7 @@ static VRDrawKind GetVRReflectionMapDrawKind(GuestShader* vertexShader, bool lef
     if (leftEye)
     {
         if (g_vrViews.valid)
-            CountVRReflection(reflection);
+            CountVRReflection(camera->reflection);
         else
             ++g_vrStatistics.noViews;
     }
@@ -2780,19 +2876,16 @@ static VRDrawKind GetVRDrawKind(GuestSurface* renderTarget, GuestSurface* depthS
     GuestSurface* surface = renderTarget != nullptr ? renderTarget : depthStencil;
 
     size_t projection = size_t(vertexShader->vrProjectionRegister) * 4;
-    float projection23 = LoadGuestConstant(g_vertexShaderConstants, projection + 11);
-    float projection33 = LoadGuestConstant(g_vertexShaderConstants, projection + 15);
+    float projection23 = LoadShaderConstant(g_vertexShaderConstants, projection + 11);
+    float projection33 = LoadShaderConstant(g_vertexShaderConstants, projection + 15);
 
     if (std::abs(projection23 + 1.0f) > 0.001f || std::abs(projection33) > 0.001f)
     {
-        XrMatrix view, gameProjection, worldToClip;
-        VRReflection reflection;
+        const VRReflectionCamera* camera = g_vrMainLensValid ? GetVRReflectionCamera(vertexShader) : nullptr;
 
-        if (g_vrMainLensValid &&
-            GetVRWorldToClip(vertexShader, view, gameProjection, worldToClip) &&
-            DecomposeVRReflection(worldToClip, reflection) &&
-            std::abs(reflection.lensX - g_vrMainLensX) <= 0.03f * g_vrMainLensX &&
-            std::abs(reflection.lensY - g_vrMainLensY) <= 0.03f * g_vrMainLensY)
+        if (camera != nullptr && camera->decomposed &&
+            std::abs(camera->reflection.lensX - g_vrMainLensX) <= 0.03f * g_vrMainLensX &&
+            std::abs(camera->reflection.lensY - g_vrMainLensY) <= 0.03f * g_vrMainLensY)
         {
             if (!g_vrViewsLatched)
                 LatchVRViews();
@@ -2800,7 +2893,7 @@ static VRDrawKind GetVRDrawKind(GuestSurface* renderTarget, GuestSurface* depthS
             if (leftEye)
             {
                 if (g_vrViews.valid)
-                    CountVRReflection(reflection);
+                    CountVRReflection(camera->reflection);
                 else
                     ++g_vrStatistics.noViews;
             }
@@ -2825,10 +2918,10 @@ static VRDrawKind GetVRDrawKind(GuestSurface* renderTarget, GuestSurface* depthS
             if (renderTarget == g_backBuffer && IsVRFrameImmersive())
             {
                 NoteVRViewLocked(g_vrStatistics.viewLockedOrtho, "camera, not perspective");
-                g_vrStatistics.lastViewLockedProjection[0] = LoadGuestConstant(g_vertexShaderConstants, projection + 0);
-                g_vrStatistics.lastViewLockedProjection[1] = LoadGuestConstant(g_vertexShaderConstants, projection + 5);
-                g_vrStatistics.lastViewLockedProjection[2] = LoadGuestConstant(g_vertexShaderConstants, projection + 12);
-                g_vrStatistics.lastViewLockedProjection[3] = LoadGuestConstant(g_vertexShaderConstants, projection + 13);
+                g_vrStatistics.lastViewLockedProjection[0] = LoadShaderConstant(g_vertexShaderConstants, projection + 0);
+                g_vrStatistics.lastViewLockedProjection[1] = LoadShaderConstant(g_vertexShaderConstants, projection + 5);
+                g_vrStatistics.lastViewLockedProjection[2] = LoadShaderConstant(g_vertexShaderConstants, projection + 12);
+                g_vrStatistics.lastViewLockedProjection[3] = LoadShaderConstant(g_vertexShaderConstants, projection + 13);
             }
         }
 
@@ -2861,8 +2954,8 @@ static VRDrawKind GetVRDrawKind(GuestSurface* renderTarget, GuestSurface* depthS
         }
     }
 
-    float lensX = std::abs(LoadGuestConstant(g_vertexShaderConstants, projection + 0));
-    float lensY = std::abs(LoadGuestConstant(g_vertexShaderConstants, projection + 5));
+    float lensX = std::abs(LoadShaderConstant(g_vertexShaderConstants, projection + 0));
+    float lensY = std::abs(LoadShaderConstant(g_vertexShaderConstants, projection + 5));
 
     if (sceneSized)
     {
@@ -2874,7 +2967,7 @@ static VRDrawKind GetVRDrawKind(GuestSurface* renderTarget, GuestSurface* depthS
             g_vrMainLensValid = true;
             g_vrMainLensSeenThisFrame = true;
 
-            g_vrMainView = LoadGuestMatrix(g_vertexShaderConstants, vertexShader->vrViewRegister);
+            g_vrMainView = LoadShaderMatrix(g_vertexShaderConstants, vertexShader->vrViewRegister);
             g_vrMainViewValid = true;
 
             {
@@ -2892,8 +2985,8 @@ static VRDrawKind GetVRDrawKind(GuestSurface* renderTarget, GuestSurface* depthS
 
                 for (size_t i = 0; i < 16; i++)
                 {
-                    g_vrStatistics.mainSampleProjection[i] = LoadGuestConstant(g_vertexShaderConstants, projection + i);
-                    g_vrStatistics.mainSampleView[i] = LoadGuestConstant(g_vertexShaderConstants, size_t(vertexShader->vrViewRegister) * 4 + i);
+                    g_vrStatistics.mainSampleProjection[i] = LoadShaderConstant(g_vertexShaderConstants, projection + i);
+                    g_vrStatistics.mainSampleView[i] = LoadShaderConstant(g_vertexShaderConstants, size_t(vertexShader->vrViewRegister) * 4 + i);
                 }
             }
         }
@@ -3068,6 +3161,11 @@ static void LogVRStatistics()
         markers.projections, markers.projectionsWithDepth, markers.projectionsWithoutMatrix, markers.scenesMoved,
         markers.scenesRendered, s.hudMarkerDraws, s.hudMarkerNearest, s.hudMarkerFarthest);
 
+    // The timed draws' ticks as the milliseconds of all draws.
+    double timedDrawMs = GetTimerTickMs() * VR_TIMED_DRAW_INTERVAL;
+    double drawMs = double(s.drawTicks) * timedDrawMs;
+    double constantUploadMs = double(s.constantUploadTicks) * timedDrawMs;
+
     if (s.timedFrames != 0)
     {
         double n = double(s.timedFrames);
@@ -3078,7 +3176,7 @@ static void LogVRStatistics()
             "Pipelines created on the render thread: {} ({:.1f} ms).",
             s.gameFrameMs / n, s.gameFrameMaxMs, s.gameUpdateMs / n, s.gameRenderMs / n, s.gameWorkMaxMs,
             s.headsetWaitMs / n, s.renderThreadWaitMs / n, s.gpuFenceWaitMs / n,
-            s.frameSpanMs / n, s.frameSpanMaxMs, s.renderThreadBusyMs / n, s.renderThreadBusyMaxMs, s.drawMs / n, s.constantUploadMs / n,
+            s.frameSpanMs / n, s.frameSpanMaxMs, s.renderThreadBusyMs / n, s.renderThreadBusyMaxMs, drawMs / n, constantUploadMs / n,
             s.gpuFrameMs / n, s.gpuFrameMaxMs, s.renderThreadPipelines, s.renderThreadPipelineMs);
 
         LOGFN("[VR] Last 5 s, constant uploads: {:.0f} per frame, {:.0f} KB per frame ({:.0f} bytes each).",
@@ -3094,8 +3192,8 @@ static void LogVRStatistics()
         }
 
         os::profiler::Mark(fmt::format("frames={} cameraDraws={} uploads={} updateMs={:.2f} renderMs={:.2f} renderThreadBusyMs={:.2f} drawMs={:.2f} uploadMs={:.2f} gpuMs={:.2f}{}",
-            s.timedFrames, s.accepted, s.constantUploads, s.gameUpdateMs / n, s.gameRenderMs / n, s.renderThreadBusyMs / n, s.drawMs / n,
-            s.constantUploadMs / n, s.gpuFrameMs / n, commands));
+            s.timedFrames, s.accepted, s.constantUploads, s.gameUpdateMs / n, s.gameRenderMs / n, s.renderThreadBusyMs / n, drawMs / n,
+            constantUploadMs / n, s.gpuFrameMs / n, commands));
     }
 
     if (s.constantUploadTestFrames[0] != 0 && s.constantUploadTestFrames[1] != 0)
@@ -3105,8 +3203,10 @@ static void LogVRStatistics()
                 double n = double(s.constantUploadTestFrames[state]);
                 uint32_t uploads = std::max(1u, s.constantUploadTestCount[state]);
 
+                double ms = double(s.constantUploadTestTicks[state]) * timedDrawMs;
+
                 return fmt::format("{:.2f} ms per frame, {:.2f} us per upload, {:.0f} KB per frame ({} frames)",
-                    s.constantUploadTestMs[state] / n, s.constantUploadTestMs[state] * 1000.0 / uploads,
+                    ms / n, ms * 1000.0 / uploads,
                     double(s.constantUploadTestBytes[state]) / 1024.0 / n, s.constantUploadTestFrames[state]);
             };
 
@@ -3306,7 +3406,7 @@ static bool ComputeVRCameraPatchUncached(VRCameraPatch& patch, uint32_t eyeIndex
     GuestShader* vertexShader = g_pipelineState.vertexShader;
     const VREyeState& eye = g_vrEyes[eyeIndex];
 
-    patch.projection = LoadGuestMatrix(g_vertexShaderConstants, vertexShader->vrProjectionRegister);
+    patch.projection = LoadShaderMatrix(g_vertexShaderConstants, vertexShader->vrProjectionRegister);
 
     float signX = patch.projection.m[0] < 0.0f ? -1.0f : 1.0f;
     float signY = patch.projection.m[5] < 0.0f ? -1.0f : 1.0f;
@@ -3320,7 +3420,7 @@ static bool ComputeVRCameraPatchUncached(VRCameraPatch& patch, uint32_t eyeIndex
     patch.projection.m[8] = patch.projectionTerms[2];
     patch.projection.m[9] = patch.projectionTerms[3];
 
-    patch.view = LoadGuestMatrix(g_vertexShaderConstants, vertexShader->vrViewRegister);
+    patch.view = LoadShaderMatrix(g_vertexShaderConstants, vertexShader->vrViewRegister);
     patch.eyeView = XrMatrixMultiply(patch.view, eye.eyeFromView);
 
     XrMatrix inverseView, inverseEyeView;
@@ -3350,9 +3450,9 @@ static void WriteVREyeDirection(float* constants, const uint32_t* guestConstants
 {
     float original[3] =
     {
-        LoadGuestConstant(guestConstants, reg * 4 + 0),
-        LoadGuestConstant(guestConstants, reg * 4 + 1),
-        LoadGuestConstant(guestConstants, reg * 4 + 2)
+        LoadShaderConstant(guestConstants, reg * 4 + 0),
+        LoadShaderConstant(guestConstants, reg * 4 + 1),
+        LoadShaderConstant(guestConstants, reg * 4 + 2)
     };
 
     float sign = (original[0] * patch.gameForward[0] + original[1] * patch.gameForward[1] + original[2] * patch.gameForward[2]) < 0.0f ? -1.0f : 1.0f;
@@ -3405,8 +3505,8 @@ static void PatchVRPixelShaderConstants(float* constants, const VRCameraPatch& p
 
     if (shader->vrInverseProjectionRegister >= 0)
     {
-        float gameProjectionX = LoadGuestConstant(g_vertexShaderConstants, vertexShader->vrProjectionRegister * 4);
-        float gameInverseProjectionX = LoadGuestConstant(g_pixelShaderConstants, shader->vrInverseProjectionRegister * 4);
+        float gameProjectionX = LoadShaderConstant(g_vertexShaderConstants, vertexShader->vrProjectionRegister * 4);
+        float gameInverseProjectionX = LoadShaderConstant(g_pixelShaderConstants, shader->vrInverseProjectionRegister * 4);
 
         XrMatrix inverseProjection;
         if (std::abs(gameProjectionX * gameInverseProjectionX - 1.0f) < 0.01f && XrMatrixInvert(patch.projection, inverseProjection))
@@ -3420,18 +3520,13 @@ static void PatchVRPixelShaderConstants(float* constants, const VRCameraPatch& p
 // after it, and either the lens's depth terms or, with a clip plane at the water,
 // the game's own depth column. The view register stays the game's (the shader's
 // lighting reads it), so the projection written is view^-1 * world to clip.
-static void PatchVRReflectionProjection(float* constants, uint32_t eyeIndex)
+static bool ComputeVRReflectionProjection(const VRReflectionCamera& camera, uint32_t eyeIndex, XrMatrix& projection)
 {
-    GuestShader* shader = g_pipelineState.vertexShader;
+    const VRReflection& reflection = camera.reflection;
 
-    XrMatrix view, gameProjection, gameWorldToClip, inverseView;
-    VRReflection reflection;
-    if (!GetVRWorldToClip(shader, view, gameProjection, gameWorldToClip) ||
-        !DecomposeVRReflection(gameWorldToClip, reflection) ||
-        !XrMatrixInvert(view, inverseView))
-    {
-        return;
-    }
+    XrMatrix inverseView;
+    if (!XrMatrixInvert(camera.view, inverseView))
+        return false;
 
     const VREyeState& eye = g_vrEyes[eyeIndex];
 
@@ -3455,8 +3550,27 @@ static void PatchVRReflectionProjection(float* constants, uint32_t eyeIndex)
             worldToClip.m[row * 4 + 2] = reflection.depthColumn[row];
     }
 
-    XrMatrix projection = XrMatrixMultiply(inverseView, worldToClip);
-    memcpy(constants + shader->vrProjectionRegister * 4, projection.m, sizeof(projection.m));
+    projection = XrMatrixMultiply(inverseView, worldToClip);
+    return true;
+}
+
+static void PatchVRReflectionProjection(float* constants, uint32_t eyeIndex)
+{
+    GuestShader* shader = g_pipelineState.vertexShader;
+
+    VRReflectionCamera* camera = GetVRReflectionCamera(shader);
+    if (camera == nullptr || !camera->decomposed)
+        return;
+
+    if (!camera->eyeValid[eyeIndex] || camera->eyeGeneration[eyeIndex] != g_vrViewsGeneration)
+    {
+        camera->eyeValid[eyeIndex] = true;
+        camera->eyeGeneration[eyeIndex] = g_vrViewsGeneration;
+        camera->eyeResult[eyeIndex] = ComputeVRReflectionProjection(*camera, eyeIndex, camera->eyeProjection[eyeIndex]);
+    }
+
+    if (camera->eyeResult[eyeIndex])
+        memcpy(constants + shader->vrProjectionRegister * 4, camera->eyeProjection[eyeIndex].m, sizeof(XrMatrix::m));
 }
 
 // The boost passes' pixel shaders (see CreateShader): full-screen distortions
@@ -3631,7 +3745,7 @@ static void NoteVRBloomFeedback(GuestSurface* renderTarget)
 {
     VRDrawStatistics& s = g_vrStatistics;
     ++s.bloomFeedbackReplaced;
-    s.lastBloomPersistence = LoadGuestConstant(g_pixelShaderConstants, 150 * 4 + 2);
+    s.lastBloomPersistence = LoadShaderConstant(g_pixelShaderConstants, 150 * 4 + 2);
 
     GuestTexture* history = g_textures[1];
     if (history != nullptr && history->vrResolvedFrom == renderTarget)
@@ -3641,7 +3755,7 @@ static void NoteVRBloomFeedback(GuestSurface* renderTarget)
 // Both write uploaded constants and read the originals: upload memory is slow to read.
 static void ReplaceVRBloomFeedbackWeight(float* constants)
 {
-    float persistence = std::clamp(LoadGuestConstant(g_pixelShaderConstants, 150 * 4 + 2), 0.0f, 0.75f);
+    float persistence = std::clamp(LoadShaderConstant(g_pixelShaderConstants, 150 * 4 + 2), 0.0f, 0.75f);
     constants[150 * 4 + 2] = persistence / (1.0f - persistence);
 }
 
@@ -3676,8 +3790,8 @@ static void NoteVRLightShafts()
 {
     VRDrawStatistics& s = g_vrStatistics;
     ++s.lightShaftPasses;
-    s.lastLightShaftGame[0] = LoadGuestConstant(g_pixelShaderConstants, 166 * 4 + 0);
-    s.lastLightShaftGame[1] = LoadGuestConstant(g_pixelShaderConstants, 166 * 4 + 1);
+    s.lastLightShaftGame[0] = LoadShaderConstant(g_pixelShaderConstants, 166 * 4 + 0);
+    s.lastLightShaftGame[1] = LoadShaderConstant(g_pixelShaderConstants, 166 * 4 + 1);
 }
 
 static void PatchVRLightShafts(float* constants, uint32_t eyeIndex, bool count)
@@ -3688,8 +3802,8 @@ static void PatchVRLightShafts(float* constants, uint32_t eyeIndex, bool count)
     // Texture coordinates to the game camera's view: a direction, so no translation.
     float gameDirection[3] =
     {
-        (LoadGuestConstant(g_pixelShaderConstants, 166 * 4 + 0) * 2.0f - 1.0f) / g_vrMainLensX,
-        (1.0f - LoadGuestConstant(g_pixelShaderConstants, 166 * 4 + 1) * 2.0f) / g_vrMainLensY,
+        (LoadShaderConstant(g_pixelShaderConstants, 166 * 4 + 0) * 2.0f - 1.0f) / g_vrMainLensX,
+        (1.0f - LoadShaderConstant(g_pixelShaderConstants, 166 * 4 + 1) * 2.0f) / g_vrMainLensY,
         -1.0f
     };
 
@@ -6355,9 +6469,10 @@ static void ExecuteVROutput()
     // frame's).
     auto now = std::chrono::steady_clock::now();
     double frameSpanMs = std::chrono::duration<double, std::milli>(now - g_vrFrameStartTime).count();
-    double busyMs = g_renderThreadBusyMs + std::chrono::duration<double, std::milli>(now - g_renderThreadBatchStart).count();
-    g_renderThreadBusyMs = 0.0;
-    g_renderThreadBatchStart = now;
+    uint64_t nowTicks = GetTimerTicks();
+    double busyMs = double(g_renderThreadBusyTicks + (nowTicks - g_renderThreadBatchStart)) * GetTimerTickMs();
+    g_renderThreadBusyTicks = 0;
+    g_renderThreadBatchStart = nowTicks;
 
     double gameFrameMs = g_presentProfiler.value;
     double gameUpdateMs = g_updateDirectorProfiler.value;
@@ -8165,6 +8280,40 @@ struct LocalRenderCommandQueue
     }
 };
 
+// The game marks the float registers it changes in lines of four (a bit per
+// line, the most significant first). Only those lines go to the render thread,
+// one after the other and byte-swapped here: copying everything from the first
+// changed line to the last moved a kilobyte or more per draw on both threads,
+// for a world matrix and a few scattered registers.
+static uint8_t* PackGuestConstantLines(const uint32_t* constants, uint64_t lines)
+{
+    uint8_t* memory = g_intermediaryUploadAllocator.allocate(uint32_t(std::popcount(lines)) * 64);
+    auto destination = reinterpret_cast<uint32_t*>(memory);
+
+    for (uint64_t rest = lines; rest != 0; destination += 16)
+    {
+        size_t line = size_t(std::countl_zero(rest));
+        rest &= ~(0x8000000000000000ull >> line);
+
+        const uint32_t* source = constants + line * 16;
+        for (size_t i = 0; i < 16; i++)
+            destination[i] = ByteSwap(source[i]);
+    }
+
+    return memory;
+}
+
+// The render thread's side: the lines into its copy of the registers.
+static void UnpackConstantLines(uint32_t* constants, const uint8_t* memory, uint64_t lines)
+{
+    for (uint64_t rest = lines; rest != 0; memory += 64)
+    {
+        size_t line = size_t(std::countl_zero(rest));
+        rest &= ~(0x8000000000000000ull >> line);
+        memcpy(constants + line * 16, memory, 64);
+    }
+}
+
 static void FlushRenderStateForMainThread(GuestDevice* device, LocalRenderCommandQueue& queue)
 {
     constexpr size_t BOOL_MASK = 0x100000000000000ull;
@@ -8196,17 +8345,10 @@ static void FlushRenderStateForMainThread(GuestDevice* device, LocalRenderComman
     uint64_t dirtyFlags = device->dirtyFlags[0].get();
     if (dirtyFlags != 0)
     {
-        int startRegister = std::countl_zero(dirtyFlags);
-        int endRegister = 64 - std::countr_zero(dirtyFlags);
-
-        uint32_t index = startRegister * 16;
-        uint32_t size = (endRegister - startRegister) * 64;
-
         auto& cmd = queue.enqueue();
         cmd.type = RenderCommandType::SetVertexShaderConstants;
-        cmd.setVertexShaderConstants.memory = g_intermediaryUploadAllocator.allocate(&device->vertexShaderFloatConstants[index], size);
-        cmd.setVertexShaderConstants.index = index;
-        cmd.setVertexShaderConstants.size = size;
+        cmd.setVertexShaderConstants.memory = PackGuestConstantLines(device->vertexShaderFloatConstants, dirtyFlags);
+        cmd.setVertexShaderConstants.lines = dirtyFlags;
 
         device->dirtyFlags[0] = 0;
     }
@@ -8214,17 +8356,15 @@ static void FlushRenderStateForMainThread(GuestDevice* device, LocalRenderComman
     dirtyFlags = device->dirtyFlags[1].get();
     if (dirtyFlags != 0)
     {
-        int startRegister = std::countl_zero(dirtyFlags);
-        int endRegister = std::min(56, 64 - std::countr_zero(dirtyFlags));
-
-        uint32_t index = startRegister * 16;
-        uint32_t size = (endRegister - startRegister) * 64;
-
-        auto& cmd = queue.enqueue();
-        cmd.type = RenderCommandType::SetPixelShaderConstants;
-        cmd.setPixelShaderConstants.memory = g_intermediaryUploadAllocator.allocate(&device->pixelShaderFloatConstants[index], size);
-        cmd.setPixelShaderConstants.index = index;
-        cmd.setPixelShaderConstants.size = size;
+        // Pixel shaders have 224 registers: the first 56 lines.
+        uint64_t lines = dirtyFlags & ~0xFFull;
+        if (lines != 0)
+        {
+            auto& cmd = queue.enqueue();
+            cmd.type = RenderCommandType::SetPixelShaderConstants;
+            cmd.setPixelShaderConstants.memory = PackGuestConstantLines(device->pixelShaderFloatConstants, lines);
+            cmd.setPixelShaderConstants.lines = lines;
+        }
 
         device->dirtyFlags[1] = 0;
     }
@@ -8286,18 +8426,16 @@ static void ProcSetSamplerState(const RenderCommand& cmd)
 static void ProcSetVertexShaderConstants(const RenderCommand& cmd)
 {
     auto& args = cmd.setVertexShaderConstants;
-    assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_vertexShaderConstants));
 
-    memcpy(&g_vertexShaderConstants[args.index], args.memory, args.size);
+    UnpackConstantLines(g_vertexShaderConstants, args.memory, args.lines);
     g_dirtyStates.vertexShaderConstants = true;
 }
 
 static void ProcSetPixelShaderConstants(const RenderCommand& cmd)
 {
     auto& args = cmd.setPixelShaderConstants;
-    assert((args.index * sizeof(uint32_t) + args.size) <= sizeof(g_pixelShaderConstants));
 
-    memcpy(&g_pixelShaderConstants[args.index], args.memory, args.size);
+    UnpackConstantLines(g_pixelShaderConstants, args.memory, args.lines);
     g_dirtyStates.pixelShaderConstants = true;
 }
 
@@ -8328,7 +8466,7 @@ static constexpr float COMMON_SLOPE_SCALED_DEPTH_BIAS_VALUE = 1.0f;
 static void NoteVRSurfaceDraw(GuestSurface* renderTarget, GuestSurface* depthStencil, VRDrawKind kind)
 {
     GuestSurface* target = renderTarget != nullptr ? renderTarget : depthStencil;
-    if (target == nullptr)
+    if (target == nullptr || !IsVRSurfaceLogOn())
         return;
 
     for (GuestSurface* surface : { renderTarget, depthStencil })
@@ -8434,7 +8572,7 @@ static void UploadSharedConstants()
     SetRootDescriptor(sharedConstants, 2);
 }
 
-// Uploads shader constants (byte-swapped), once or, for constants rewritten per
+// Uploads shader constants, once or, for constants rewritten per
 // eye in single-pass stereo, once per eye, `patch` rewriting each block (its
 // constants, its index): the registers of the mask, the others left as they are
 // (the shader does not read them). Upload memory is only written: reading it
@@ -8467,8 +8605,7 @@ static UploadAllocation UploadShaderConstants(const uint32_t (&constants)[N], ui
 
             size_t last = std::min(RegisterCount, first + std::countr_one(registerMask[first / 64] >> (first % 64)));
 
-            for (size_t i = first * 4; i < last * 4; i++)
-                blockMemory[i] = ByteSwap(constants[i]);
+            memcpy(blockMemory + first * 4, constants + first * 4, (last - first) * 16);
 
             bytes += (last - first) * 16;
             first = last;
@@ -8482,15 +8619,16 @@ static UploadAllocation UploadShaderConstants(const uint32_t (&constants)[N], ui
     return allocation;
 }
 
-// The line uploads (see UseVRConstantLineUploads): each block is built in
-// cached memory from the lines holding the mask's registers and patched there,
-// then copied out whole, line after line. The allocation ends at the last line
-// (a second block starts a whole block after the first, where the shaders read
-// it) but the GPU may read up to the block's end, so that stays in the buffer.
+// The line uploads (see UseVRConstantLineUploads): the lines holding the mask's
+// registers are copied out whole, line after line; a block that `patch`
+// rewrites (`patched`) is first built in cached memory and patched there. The
+// allocation ends at the last line (a second block starts a whole block after
+// the first, where the shaders read it) but the GPU may read up to the block's
+// end, so that stays in the buffer.
 alignas(64) static uint32_t g_vrConstantStaging[1024];
 
 template<size_t N, typename TPatch>
-static UploadAllocation UploadShaderConstantLines(const uint32_t (&constants)[N], uint32_t blockCount, uint64_t lines, const TPatch& patch)
+static UploadAllocation UploadShaderConstantLines(const uint32_t (&constants)[N], uint32_t blockCount, uint64_t lines, bool patched, const TPatch& patch)
 {
     constexpr size_t LineCount = N / 16;
     static_assert(N % 16 == 0 && LineCount <= 64 && N <= std::size(g_vrConstantStaging));
@@ -8508,22 +8646,26 @@ static UploadAllocation UploadShaderConstantLines(const uint32_t (&constants)[N]
 
     for (uint32_t block = 0; block < blockCount; block++)
     {
-        for (uint64_t rest = lines; rest != 0; rest &= rest - 1)
+        const uint32_t* source = constants;
+
+        if (patched)
         {
-            size_t first = size_t(std::countr_zero(rest)) * 16;
+            for (uint64_t rest = lines; rest != 0; rest &= rest - 1)
+            {
+                size_t first = size_t(std::countr_zero(rest)) * 16;
+                memcpy(g_vrConstantStaging + first, constants + first, 64);
+            }
 
-            for (size_t i = first; i < first + 16; i++)
-                g_vrConstantStaging[i] = ByteSwap(constants[i]);
+            patch(reinterpret_cast<float*>(g_vrConstantStaging), block);
+            source = g_vrConstantStaging;
         }
-
-        patch(reinterpret_cast<float*>(g_vrConstantStaging), block);
 
         uint8_t* destination = allocation.memory + block * sizeof(constants);
 
         for (uint64_t rest = lines; rest != 0; rest &= rest - 1)
         {
             size_t line = size_t(std::countr_zero(rest));
-            memcpy(destination + line * 64, g_vrConstantStaging + line * 16, 64);
+            memcpy(destination + line * 64, source + line * 16, 64);
         }
     }
 
@@ -8809,7 +8951,7 @@ static void FlushRenderStateForRenderThread()
     if (!IsVRConstantSubset(pixelConstantMask, g_vrUploadedPixelConstants))
         g_dirtyStates.pixelShaderConstants = true;
 
-    auto vrUploadStart = std::chrono::steady_clock::now();
+    uint64_t vrUploadStart = g_vrDrawTimed ? GetTimerTicks() : 0;
 
     // The eye of the first block: the eye frame replay draws, or the left eye.
     uint32_t vrFirstEye = (!g_vrSinglePass && g_vrPass > 0) ? uint32_t(g_vrPass) : 0;
@@ -8838,8 +8980,10 @@ static void FlushRenderStateForRenderThread()
                     PatchVRReflectionProjection(constants, vrFirstEye + i);
             };
 
+        bool patched = vrPatch[0] || vrPatch[1] || vrDrawKind == VRDrawKind::Reflection;
+
         auto vertexShaderConstants = vrLineUploads ?
-            UploadShaderConstantLines(g_vertexShaderConstants, vrVertexBlocks, GetVRConstantLines(g_pipelineState.vertexShader), patchVertexConstants) :
+            UploadShaderConstantLines(g_vertexShaderConstants, vrVertexBlocks, GetVRConstantLines(g_pipelineState.vertexShader), patched, patchVertexConstants) :
             UploadShaderConstants(g_vertexShaderConstants, vrVertexBlocks, vertexConstantMask, patchVertexConstants);
 
         memcpy(g_vrUploadedVertexConstants, vertexConstantMask, sizeof(g_vrUploadedVertexConstants));
@@ -8880,8 +9024,11 @@ static void FlushRenderStateForRenderThread()
                     NeutraliseVRDepthOfField(constants, count);
             };
 
+        bool patched = ((vrPatch[0] || vrPatch[1]) && vrPixelPatchShader != nullptr) || vrNeutraliseBoost || vrPlaceBoostOnPanel ||
+            vrReplaceBloomFeedback || vrPatchLightShafts || vrNeutraliseDepthOfField;
+
         auto pixelShaderConstants = vrLineUploads ?
-            UploadShaderConstantLines(g_pixelShaderConstants, vrPixelBlocks, GetVRConstantLines(g_pipelineState.pixelShader), patchPixelConstants) :
+            UploadShaderConstantLines(g_pixelShaderConstants, vrPixelBlocks, GetVRConstantLines(g_pipelineState.pixelShader), patched, patchPixelConstants) :
             UploadShaderConstants(g_pixelShaderConstants, vrPixelBlocks, pixelConstantMask, patchPixelConstants);
 
         memcpy(g_vrUploadedPixelConstants, pixelConstantMask, sizeof(g_vrUploadedPixelConstants));
@@ -8892,13 +9039,13 @@ static void FlushRenderStateForRenderThread()
         SetRootDescriptor(pixelShaderConstants, 1);
     }
 
-    double vrUploadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vrUploadStart).count();
-    g_vrStatistics.constantUploadMs += vrUploadMs;
+    uint64_t vrUploadTicks = g_vrDrawTimed ? GetTimerTicks() - vrUploadStart : 0;
+    g_vrStatistics.constantUploadTicks += vrUploadTicks;
 
     if (g_vrConstantUploadTestState >= 0)
     {
         VRDrawStatistics& s = g_vrStatistics;
-        s.constantUploadTestMs[g_vrConstantUploadTestState] += vrUploadMs;
+        s.constantUploadTestTicks[g_vrConstantUploadTestState] += vrUploadTicks;
         s.constantUploadTestCount[g_vrConstantUploadTestState] += s.constantUploads - vrUploadsBefore;
         s.constantUploadTestBytes[g_vrConstantUploadTestState] += s.constantUploadBytes - vrUploadBytesBefore;
     }
@@ -9014,9 +9161,28 @@ static void DrawPrimitive(GuestDevice* device, uint32_t primitiveType, uint32_t 
     queue.submit();
 }
 
+VRDrawTimer::VRDrawTimer()
+{
+    // A xorshift generator: draws come in regular patterns a fixed stride could follow.
+    uint32_t random = g_vrDrawTimerRandom;
+    random ^= random << 13;
+    random ^= random >> 17;
+    random ^= random << 5;
+    g_vrDrawTimerRandom = random;
+
+    timed = (random % VR_TIMED_DRAW_INTERVAL) == 0;
+    g_vrDrawTimed = timed;
+
+    if (timed)
+        start = GetTimerTicks();
+}
+
 VRDrawTimer::~VRDrawTimer()
 {
-    g_vrStatistics.drawMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (timed)
+        g_vrStatistics.drawTicks += GetTimerTicks() - start;
+
+    g_vrDrawTimed = false;
 }
 
 static void ProcDrawPrimitive(const RenderCommand& cmd)
@@ -9858,12 +10024,12 @@ static std::thread g_renderThread([]
         while (true)
         {
             size_t count = g_renderQueue.wait_dequeue_bulk(commands, std::size(commands));
-            g_renderThreadBatchStart = std::chrono::steady_clock::now();
+            g_renderThreadBatchStart = GetTimerTicks();
 
             for (size_t i = 0; i < count; i++)
                 ProcessRenderCommand(commands[i]);
 
-            g_renderThreadBusyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_renderThreadBatchStart).count();
+            g_renderThreadBusyTicks += GetTimerTicks() - g_renderThreadBatchStart;
         }
     });
 
