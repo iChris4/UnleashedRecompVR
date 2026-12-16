@@ -527,7 +527,9 @@ static std::unique_ptr<RenderPipeline> g_vrMirrorPipeline;
 static VRImages g_vrImages;
 
 // How the render thread drew the frame for the headset. Written by the render
-// thread before it signals g_executedCommandList, read by the presenting thread after.
+// thread, which then hands the frame to the headset itself when Present did not
+// wait (see g_presentDeferred), else signals g_executedCommandList for the
+// presenting thread to.
 static VRFrameResult g_vrFrameResult;
 
 struct std::unique_ptr<RenderDescriptorSet> g_textureDescriptorSet;
@@ -774,7 +776,12 @@ struct IntermediaryUploadAllocator
     }
 };
 
-static IntermediaryUploadAllocator g_intermediaryUploadAllocator;
+// The game thread's copies for the render thread (constants, DrawPrimitiveUP
+// vertices), a half per frame: the render thread may still read the last
+// frame's while the game thread records the next one (see g_presentDeferred).
+static IntermediaryUploadAllocator g_intermediaryUploadAllocators[2];
+static uint32_t g_intermediaryUploadIndex;
+static IntermediaryUploadAllocator* g_intermediaryUploadAllocator = &g_intermediaryUploadAllocators[0];
 
 static std::vector<GuestResource*> g_tempResources[NUM_FRAMES];
 static std::vector<std::unique_ptr<RenderBuffer>> g_tempBuffers[NUM_FRAMES];
@@ -936,7 +943,22 @@ static void DestructTempResources()
 }
 
 static std::thread::id g_presentThreadId = std::this_thread::get_id();
+static std::thread::id g_renderThreadId;
 static std::atomic<bool> g_readyForCommands;
+
+// VR with the pacing thread ([VR] VRPipelinedPresent): Present does not wait
+// for the render thread to execute the frame, so the game's next update runs
+// while the render thread finishes it. The render thread then hands the frame
+// to the headset itself (VR::EndFrame) and moves on to the next frame's command
+// list and upload memory (AdvanceFrame). The next Present waits for that (long
+// done by then), shows the frame in the mirror window and acquires the
+// window's next image (FinishDeferredPresent). Frames with a change pending
+// (the headset's resolution, the screen's size, the window's swap chain) wait
+// as before. Presenting thread only.
+static bool g_presentDeferred;
+static uint32_t g_presentDeferredFrame;
+
+static void FinishDeferredPresent();
 
 PPC_FUNC_IMPL(__imp__sub_824ECA00);
 PPC_FUNC(sub_824ECA00)
@@ -1246,8 +1268,18 @@ struct RenderCommand
 
         struct
         {
+            // Present did not wait for this frame: the render thread hands it
+            // to the headset itself (see g_presentDeferred).
+            bool handOver;
+        } executeCommandList;
+
+        struct
+        {
             // VR: the frame just recorded drew a movie (see g_vrMovieFrame).
             bool vrMovieFrame;
+            // Present did not wait for the frame before: the render thread
+            // moves on to this frame's resources itself (AdvanceFrame).
+            bool advanceFrame;
         } beginCommandList;
     };
 };
@@ -1715,6 +1747,7 @@ struct VRDrawStatistics
     double headsetWaitMs;
     double renderThreadWaitMs;
     double gpuFenceWaitMs;
+    uint32_t pipelinedFrames; // Presented without waiting for the render thread.
     double frameSpanMs;
     double frameSpanMaxMs;
     double renderThreadBusyMs;
@@ -3242,11 +3275,11 @@ static void LogVRStatistics()
         double n = double(s.timedFrames);
 
         LOGFN("[VR] Last 5 s, timings per frame: game thread {:.2f} ms (max {:.2f}): update {:.2f} ms, render {:.2f} ms (max of both {:.2f}), "
-            "waits for the headset {:.2f} ms, for the render thread {:.2f} ms, for the GPU {:.2f} ms. "
+            "waits for the headset {:.2f} ms, for the render thread {:.2f} ms, for the GPU {:.2f} ms ({} frames presented without waiting for the render thread). "
             "Render thread {:.2f} ms (max {:.2f}), busy {:.2f} ms (max {:.2f}), of which draws {:.2f} ms (constant uploads {:.2f} ms). GPU {:.2f} ms (max {:.2f}). "
             "Pipelines created on the render thread: {} ({:.1f} ms).",
             s.gameFrameMs / n, s.gameFrameMaxMs, s.gameUpdateMs / n, s.gameRenderMs / n, s.gameWorkMaxMs,
-            s.headsetWaitMs / n, s.renderThreadWaitMs / n, s.gpuFenceWaitMs / n,
+            s.headsetWaitMs / n, s.renderThreadWaitMs / n, s.gpuFenceWaitMs / n, s.pipelinedFrames,
             s.frameSpanMs / n, s.frameSpanMaxMs, s.renderThreadBusyMs / n, s.renderThreadBusyMaxMs, drawMs / n, constantUploadMs / n,
             s.gpuFrameMs / n, s.gpuFrameMaxMs, s.renderThreadPipelines, s.renderThreadPipelineMs);
 
@@ -5273,6 +5306,11 @@ static uint32_t g_waitForGPUCount = 0;
 
 void Video::WaitForGPU()
 {
+    // From the presenting thread after a Present that did not wait: the render
+    // thread first executes that frame.
+    if (std::this_thread::get_id() != g_renderThreadId && g_presentDeferred)
+        FinishDeferredPresent();
+
     g_waitForGPUCount++;
 
     // Wait for all queued frames to finish.
@@ -6117,62 +6155,11 @@ void Video::WaitOnSwapChain()
 static bool g_shouldPrecompilePipelines;
 static std::atomic<bool> g_executedCommandList;
 
-void Video::Present() 
+// Moves on to the next frame's command list once the GPU is done with it, and
+// reads its timestamps. Run by the presenting thread once the render thread
+// executed the frame, or by the render thread itself when Present did not wait.
+static void AdvanceFrame()
 {
-    g_readyForCommands = false;
-
-    RenderCommand cmd;
-    cmd.type = RenderCommandType::ExecutePendingStretchRectCommands;
-    EnqueueRenderCommand(cmd);
-
-    DrawImGui();
-
-    if (VR::IsActive())
-    {
-        // Frames presented without CApplication::Update (the installer, or the
-        // main thread after the loading thread presented) begin their XR frame here.
-        VR::BeginFrame();
-        VR::AcquireImages(g_vrImages);
-    }
-
-    cmd.type = RenderCommandType::ExecuteCommandList;
-    EnqueueRenderCommand(cmd);
-
-    // All the shaders are available at this point. We can precompile embedded PSOs then.
-    if (g_shouldPrecompilePipelines)
-    {
-        EnqueuePipelineTask(PipelineTaskType::PrecompilePipelines, {});
-        g_shouldPrecompilePipelines = false;
-    }
-
-    g_executeWaitProfiler.Begin();
-    g_executedCommandList.wait(false);
-    g_executeWaitProfiler.End();
-    g_executedCommandList = false;
-
-    // The copy into the headset image has been submitted; hand it to the compositor.
-    bool pacedByVR = false;
-    if (VR::IsActive())
-    {
-        pacedByVR = VR::EndFrame(g_vrFrameResult);
-        g_vrImages = {};
-    }
-
-    if (g_swapChainValid)
-    {
-        if (g_pendingWaitOnSwapChain && !VR::IsActive())
-        {
-            g_presentWaitProfiler.Begin();
-            g_swapChain->wait(); // Never gonna happen outside loading threads as explained above.
-            g_presentWaitProfiler.End();
-        }
-
-        RenderCommandSemaphore* signalSemaphores[] = { g_renderSemaphores[g_frame].get() };
-        g_swapChainValid = g_swapChain->present(g_backBufferIndex, signalSemaphores, std::size(signalSemaphores));
-    }
-
-    g_pendingWaitOnSwapChain = true;
-
     g_frame = g_nextFrame;
     g_nextFrame = (g_frame + 1) % NUM_FRAMES;
 
@@ -6236,38 +6223,164 @@ void Video::Present()
             }
         }
     }
+}
 
-    // VR: a new headset resolution replaces the headset's images once the GPU
-    // is done with the old ones (the render thread waits for BeginCommandList),
-    // and the game's screen follows.
-    if (VR::IsActive() && VR::IsRenderScalePending())
+// The frame's command list starts with fresh upload memory and states.
+static void ResetFrameResources()
+{
+    g_dirtyStates = DirtyStates(true);
+    g_uploadAllocators[g_frame].reset();
+    g_triangleFanIndexData.reset();
+    g_quadIndexData.reset();
+}
+
+// Presenting thread: the frame whose Present did not wait has been executed
+// once the render thread began the next one. It goes to the mirror window, and
+// the window's next image is acquired for the frame recorded since, whose
+// index g_frame holds until the BeginCommandList the next Present enqueues.
+static void FinishDeferredPresent()
+{
+    g_executeWaitProfiler.Begin();
+    g_readyForCommands.wait(false);
+    g_executeWaitProfiler.End();
+
+    g_presentDeferred = false;
+
+    if (g_swapChainValid)
     {
-        for (size_t i = 0; i < NUM_FRAMES; i++)
+        RenderCommandSemaphore* signalSemaphores[] = { g_renderSemaphores[g_presentDeferredFrame].get() };
+        g_swapChainValid = g_swapChain->present(g_backBufferIndex, signalSemaphores, std::size(signalSemaphores));
+    }
+
+    if (g_swapChainValid)
+    {
+        g_swapChainAcquireProfiler.Begin();
+        g_swapChainValid = g_swapChain->acquireTexture(g_acquireSemaphores[g_frame].get(), &g_backBufferIndex);
+        g_swapChainAcquireProfiler.End();
+    }
+}
+
+void Video::Present() 
+{
+    // The previous frame's Present did not wait: finish it. In VR the render
+    // thread must have begun this frame (long done) before g_frame and
+    // g_vrImages are used below.
+    if (g_presentDeferred)
+        FinishDeferredPresent();
+    else if (VR::IsActive())
+        g_readyForCommands.wait(false);
+
+    g_readyForCommands = false;
+
+    RenderCommand cmd;
+    cmd.type = RenderCommandType::ExecutePendingStretchRectCommands;
+    EnqueueRenderCommand(cmd);
+
+    DrawImGui();
+
+    bool handOver = false;
+
+    if (VR::IsActive())
+    {
+        // Frames presented without CApplication::Update (the installer, or the
+        // main thread after the loading thread presented) begin their XR frame here.
+        VR::BeginFrame();
+        bool handedOver = VR::AcquireImages(g_vrImages);
+
+        // The render thread can end the frame itself when the pacing thread
+        // submits it, unless something below needs the render thread idle.
+        handOver = handedOver && VR::IsPaced() && Config::VRPipelinedPresent && g_swapChainValid &&
+            !g_needsResize && !VR::IsRenderScalePending() && !g_swapChain->needsResize();
+    }
+
+    cmd.type = RenderCommandType::ExecuteCommandList;
+    cmd.executeCommandList.handOver = handOver;
+    EnqueueRenderCommand(cmd);
+
+    // All the shaders are available at this point. We can precompile embedded PSOs then.
+    if (g_shouldPrecompilePipelines)
+    {
+        EnqueuePipelineTask(PipelineTaskType::PrecompilePipelines, {});
+        g_shouldPrecompilePipelines = false;
+    }
+
+    bool pacedByVR = false;
+
+    if (handOver)
+    {
+        // The render thread hands the frame to the headset and moves on to the
+        // next one; the next Present shows it in the mirror window.
+        pacedByVR = true;
+        g_presentDeferred = true;
+        g_presentDeferredFrame = g_frame;
+    }
+    else
+    {
+        g_executeWaitProfiler.Begin();
+        g_executedCommandList.wait(false);
+        g_executeWaitProfiler.End();
+        g_executedCommandList = false;
+
+        // The copy into the headset image has been submitted; hand it to the compositor.
+        if (VR::IsActive())
         {
-            if (g_commandListStates[i])
+            pacedByVR = VR::EndFrame(g_vrFrameResult);
+            g_vrImages = {};
+        }
+
+        if (g_swapChainValid)
+        {
+            if (g_pendingWaitOnSwapChain && !VR::IsActive())
             {
-                g_queue->waitForCommandFence(g_commandFences[i].get());
-                g_commandListStates[i] = false;
+                g_presentWaitProfiler.Begin();
+                g_swapChain->wait(); // Never gonna happen outside loading threads as explained above.
+                g_presentWaitProfiler.End();
+            }
+
+            RenderCommandSemaphore* signalSemaphores[] = { g_renderSemaphores[g_frame].get() };
+            g_swapChainValid = g_swapChain->present(g_backBufferIndex, signalSemaphores, std::size(signalSemaphores));
+        }
+
+        AdvanceFrame();
+
+        // VR: a new headset resolution replaces the headset's images once the GPU
+        // is done with the old ones (the render thread waits for BeginCommandList),
+        // and the game's screen follows.
+        if (VR::IsActive() && VR::IsRenderScalePending())
+        {
+            for (size_t i = 0; i < NUM_FRAMES; i++)
+            {
+                if (g_commandListStates[i])
+                {
+                    g_queue->waitForCommandFence(g_commandFences[i].get());
+                    g_commandListStates[i] = false;
+                }
+            }
+
+            if (VR::ApplyRenderScale())
+            {
+                g_needsResize = true;
+                Video::ComputeViewportDimensions();
             }
         }
 
-        if (VR::ApplyRenderScale())
-        {
-            g_needsResize = true;
-            Video::ComputeViewportDimensions();
-        }
+        ResetFrameResources();
     }
 
-    g_dirtyStates = DirtyStates(true);
-    g_uploadAllocators[g_frame].reset();
-    g_intermediaryUploadAllocator.reset();
-    g_triangleFanIndexData.reset();
-    g_quadIndexData.reset();
+    g_pendingWaitOnSwapChain = true;
 
-    CheckSwapChain();
+    // The other half of the game thread's copies: the render thread is done
+    // with it, having executed the frame before this one.
+    g_intermediaryUploadIndex ^= 1;
+    g_intermediaryUploadAllocator = &g_intermediaryUploadAllocators[g_intermediaryUploadIndex];
+    g_intermediaryUploadAllocator->reset();
+
+    if (!handOver)
+        CheckSwapChain();
 
     cmd.type = RenderCommandType::BeginCommandList;
     cmd.beginCommandList.vrMovieFrame = g_guestFrameDrawsMovie;
+    cmd.beginCommandList.advanceFrame = handOver;
     g_guestFrameDrawsMovie = false;
     EnqueueRenderCommand(cmd);
 
@@ -6599,6 +6712,9 @@ static void ExecuteVROutput()
 
 static void ProcExecuteCommandList(const RenderCommand& cmd)
 {
+    if (cmd.executeCommandList.handOver)
+        ++g_vrStatistics.pipelinedFrames;
+
     if (VR::IsActive() && g_vrOutputTexture != nullptr && g_backBuffer->texture == g_intermediaryBackBufferTexture.get())
     {
         ExecuteVROutput();
@@ -6682,12 +6798,33 @@ static void ProcExecuteCommandList(const RenderCommand& cmd)
 
     g_commandListStates[g_frame] = true;
 
-    g_executedCommandList = true;
-    g_executedCommandList.notify_one();
+    // Present did not wait for this frame: hand it to the headset now.
+    if (cmd.executeCommandList.handOver)
+    {
+        VR::EndFrame(g_vrFrameResult);
+        g_vrImages = {};
+    }
+    else
+    {
+        g_executedCommandList = true;
+        g_executedCommandList.notify_one();
+    }
 }
 
 static void ProcBeginCommandList(const RenderCommand& cmd)
 {
+    // Present did not wait for the frame before: move on to this frame's
+    // command list and upload memory here. The wait for the GPU is not counted
+    // as the render thread's work.
+    if (cmd.beginCommandList.advanceFrame)
+    {
+        uint64_t advanceStart = GetTimerTicks();
+        AdvanceFrame();
+        g_renderThreadBatchStart += GetTimerTicks() - advanceStart;
+
+        ResetFrameResources();
+    }
+
     g_vrMovieFrame = cmd.beginCommandList.vrMovieFrame;
     DestructTempResources();
     BeginCommandList();
@@ -8381,7 +8518,7 @@ struct LocalRenderCommandQueue
 // for a world matrix and a few scattered registers.
 static uint8_t* PackGuestConstantLines(const uint32_t* constants, uint64_t lines)
 {
-    uint8_t* memory = g_intermediaryUploadAllocator.allocate(uint32_t(std::popcount(lines)) * 64);
+    uint8_t* memory = g_intermediaryUploadAllocator->allocate(uint32_t(std::popcount(lines)) * 64);
     auto destination = reinterpret_cast<uint32_t*>(memory);
 
     for (uint64_t rest = lines; rest != 0; destination += 16)
@@ -9370,7 +9507,7 @@ static void DrawPrimitiveUP(GuestDevice* device, uint32_t primitiveType, uint32_
     cmd.type = RenderCommandType::DrawPrimitiveUP;
     cmd.drawPrimitiveUP.primitiveType = primitiveType;
     cmd.drawPrimitiveUP.primitiveCount = primitiveCount;
-    cmd.drawPrimitiveUP.vertexStreamZeroData = g_intermediaryUploadAllocator.allocate(vertexStreamZeroData, primitiveCount * vertexStreamZeroStride);
+    cmd.drawPrimitiveUP.vertexStreamZeroData = g_intermediaryUploadAllocator->allocate(vertexStreamZeroData, primitiveCount * vertexStreamZeroStride);
     cmd.drawPrimitiveUP.vertexStreamZeroSize = primitiveCount * vertexStreamZeroStride;
     cmd.drawPrimitiveUP.vertexStreamZeroStride = vertexStreamZeroStride;
     cmd.drawPrimitiveUP.csdFilterState = g_csdFilterState;
@@ -10113,6 +10250,7 @@ static std::thread g_renderThread([]
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         GuestThread::SetThreadName(GetCurrentThreadId(), "Render Thread");
 #endif
+        g_renderThreadId = std::this_thread::get_id();
 
         RenderCommand commands[32];
 

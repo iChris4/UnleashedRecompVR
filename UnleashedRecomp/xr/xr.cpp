@@ -115,8 +115,15 @@ static void StopPacing();
 static XrSwapchainState g_screenSwapchain;
 static XrSwapchainState g_eyeSwapchains[2];
 
+// The frame the game began last (until AcquireImages hands it over), and the
+// frame handed over for rendering (until EndFrame ends it), with when the game
+// began it. With the pacing thread the render thread ends a frame while the
+// game begins the next one, so there can be one of each.
 static PortVr::OpenXRFrame g_frame;
 static bool g_frameBegun;
+static PortVr::OpenXRFrame g_submittedFrame;
+static bool g_frameSubmitted;
+static std::chrono::steady_clock::time_point g_submittedFrameBeginTime;
 static std::atomic<bool> g_inputFocused;
 
 // The head pose the game camera stands at (its position and heading), set on
@@ -624,6 +631,7 @@ void VR::Shutdown()
     }
 
     g_frameBegun = false;
+    g_frameSubmitted = false;
     g_inputFocused = false;
     g_retainedLayer = {};
 
@@ -758,20 +766,46 @@ void VR::BeginFrame()
         XrInput::Idle();
 }
 
-void VR::AcquireImages(VRImages& images)
+bool VR::AcquireImages(VRImages& images)
 {
     std::lock_guard lock(g_mutex);
 
     images = {};
 
-    if (!g_frameBegun || !g_frame.should_render)
-        return;
+    // The previous frame is ended before this one is handed over (the
+    // swapchains' images are waited for and released in order). Should it not
+    // be, it is dropped: the headset keeps showing the frame before.
+    if (g_frameSubmitted)
+    {
+        LOGN_WARNING("[VR] A frame was handed over before the previous one ended; dropping the previous one.");
+        g_frameSubmitted = false;
+
+        for (XrSwapchainState* swapchain : { &g_screenSwapchain, &g_eyeSwapchains[0], &g_eyeSwapchains[1] })
+            ReleaseSwapchain(*swapchain);
+    }
+
+    if (!g_frameBegun)
+        return false;
+
+    g_frameBegun = false;
+    g_frameSubmitted = true;
+    g_submittedFrame = g_frame;
+    g_submittedFrameBeginTime = g_gameFrameBeginTime;
+
+    if (!g_frame.should_render)
+        return true;
 
     // Whether this frame shows the world or the screen is only known once the
     // render thread has seen its draws, so all three images are acquired.
     images.screen = AcquireSwapchain(g_screenSwapchain);
     images.eyes[0] = AcquireSwapchain(g_eyeSwapchains[0]);
     images.eyes[1] = AcquireSwapchain(g_eyeSwapchains[1]);
+    return true;
+}
+
+bool VR::IsPaced()
+{
+    return g_pacingEnabled && IsActive();
 }
 
 // Ends a frame with a retained layer (or none). g_mutex is held.
@@ -846,11 +880,14 @@ static void KeepAlive()
         return;
     }
 
-    // A frame the game began before stalling is ended with the old picture.
-    if (g_frameBegun)
+    // A frame the game began (or handed over without images) before stalling
+    // is ended with the old picture. Without the pacing thread the game ends
+    // each frame before it begins the next, so there is at most one.
+    if (g_frameBegun || g_frameSubmitted)
     {
+        EndFrameWithLayer(g_frameSubmitted ? g_submittedFrame : g_frame, g_retainedLayer);
         g_frameBegun = false;
-        EndFrameWithLayer(g_frame, g_retainedLayer);
+        g_frameSubmitted = false;
         return;
     }
 
@@ -1109,10 +1146,11 @@ bool VR::EndFrame(const VRFrameResult& result)
 {
     std::lock_guard lock(g_mutex);
 
-    if (!g_frameBegun)
+    if (!g_frameSubmitted)
         return false;
 
-    g_frameBegun = false;
+    g_frameSubmitted = false;
+    const PortVr::OpenXRFrame& frame = g_submittedFrame;
 
     // The render thread's copies into the images were submitted to the queue the
     // session was created with, so the runtime orders its reads after them.
@@ -1141,7 +1179,7 @@ bool VR::EndFrame(const VRFrameResult& result)
     // submits these images with another frame's poses.
     if (g_pacingEnabled)
     {
-        double frameMs = std::chrono::duration<double, std::milli>(g_lastGameFrameTime - g_gameFrameBeginTime).count();
+        double frameMs = std::chrono::duration<double, std::milli>(g_lastGameFrameTime - g_submittedFrameBeginTime).count();
         g_gameFrameMs += (std::clamp(frameMs, 0.0, 50.0) - g_gameFrameMs) * 0.2;
     }
 
@@ -1156,11 +1194,11 @@ bool VR::EndFrame(const VRFrameResult& result)
             }
             else
             {
-                EndFrameWithLayer(g_frame, layer);
+                EndFrameWithLayer(frame, layer);
             }
         };
 
-    if (mode == VRFrameMode::None || !g_frame.should_render)
+    if (mode == VRFrameMode::None || !frame.should_render)
     {
         if (g_pacingEnabled)
         {
@@ -1170,7 +1208,7 @@ bool VR::EndFrame(const VRFrameResult& result)
         else
         {
             auto queueLock = LockGraphicsQueue();
-            g_runtime->EndFrameWithoutLayers(g_frame);
+            g_runtime->EndFrameWithoutLayers(frame);
         }
 
         return true;
@@ -1293,7 +1331,7 @@ bool VR::ApplyRenderScale()
         return false;
 
     std::lock_guard lock(g_mutex);
-    if (g_runtime == nullptr || !g_runtime->HasSession() || g_frameBegun)
+    if (g_runtime == nullptr || !g_runtime->HasSession() || g_frameBegun || g_frameSubmitted)
         return false;
 
     uint32_t width, height;

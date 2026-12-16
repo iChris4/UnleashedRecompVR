@@ -65,11 +65,13 @@ struct VRFrameResult
 // Threads: Init and CreateSession run on the main thread inside
 // Video::CreateHostDevice. The frame functions run on whichever guest thread
 // presents (the main thread, or the loading thread while it owns presentation);
-// they are serialised internally. The render thread never calls OpenXR: it reads
-// the views with GetViews and renders into the images AcquireImages returned.
-// Unless [VR] VRPacingThread is off, the headset's own frame loop (xrWaitFrame,
+// they are serialised internally. The render thread reads the views with
+// GetViews and renders into the images AcquireImages returned. Unless
+// [VR] VRPacingThread is off, the headset's own frame loop (xrWaitFrame,
 // xrBeginFrame, xrEndFrame) runs on a pacing thread at the headset's rate, and
-// the frame functions only hand it the game's frames (see xr.cpp).
+// the frame functions only hand it the game's frames (see xr.cpp); the render
+// thread may then end a frame itself (EndFrame, see IsPaced) while the game
+// begins its next one.
 struct VR
 {
     // Set from --vr or [VR] VREnabled before the video device is created.
@@ -100,13 +102,20 @@ struct VR
     // the pacing thread it only waits when the game is ahead of the headset.
     static void BeginFrame();
 
-    // Acquires the frame's images (all null when the headset shows nothing).
-    static void AcquireImages(VRImages& images);
+    // Hands the frame begun last over for rendering and acquires its images
+    // (all null when the headset shows nothing). True when a frame was begun,
+    // which EndFrame then ends; BeginFrame may begin the next one meanwhile.
+    static bool AcquireImages(VRImages& images);
 
-    // Releases the images and submits the frame as the render thread rendered
-    // it (or hands it to the pacing thread). True when a frame begun for the
-    // headset was ended, so the headset paced this frame.
+    // Releases the images and submits the frame handed over last as the render
+    // thread rendered it (or hands it to the pacing thread). True when a frame
+    // begun for the headset was ended, so the headset paced this frame.
     static bool EndFrame(const VRFrameResult& result);
+
+    // The pacing thread runs the headset's frame loop: EndFrame only hands it
+    // the frame, and may be called by the render thread once it submitted the
+    // frame's work, while the game begins its next frame.
+    static bool IsPaced();
 
     // The views located for the frame begun last. Any thread.
     static void GetViews(VRViews& views);
@@ -167,8 +176,9 @@ struct VR
     static bool IsActive() { return false; }
     static void Shutdown() {}
     static void BeginFrame() {}
-    static void AcquireImages(VRImages&) {}
+    static bool AcquireImages(VRImages&) { return false; }
     static bool EndFrame(const VRFrameResult&) { return false; }
+    static bool IsPaced() { return false; }
     static void GetViews(VRViews& views) { views = {}; }
     static bool GetHiddenAreaMesh(uint32_t, std::vector<float>&, uint32_t&) { return false; }
     static void Recenter() {}
