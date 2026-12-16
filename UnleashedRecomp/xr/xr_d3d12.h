@@ -15,8 +15,16 @@ namespace XrD3D12
 {
     inline constexpr const char* EXTENSION_NAME = "XR_KHR_D3D12_enable";
 
-    // Must run after the OpenXR instance exists and before the D3D12 device is created.
-    bool QueryGraphicsRequirements(PortVr::OpenXRRuntime& runtime);
+    // Must run after the OpenXR instance exists and before the D3D12 device is
+    // created. With deviceRemovalData ([VR] VRDeviceRemovalData), also turns on
+    // the device removal data (DRED) for that device; its breadcrumbs cost a
+    // little on every command, so it is for diagnosing a removed device.
+    bool QueryGraphicsRequirements(PortVr::OpenXRRuntime& runtime, bool deviceRemovalData);
+
+    // Logs once why the device was removed: the reason and, with the device
+    // removal data on, each command list's operations up to the first that did
+    // not complete, and the page fault's address. True when the device was removed.
+    bool LogDeviceRemoval(plume::RenderDevice* device);
 
     // The description of the DXGI adapter the runtime requires, for plume's
     // preferred device name. Empty when no adapter matches its LUID.

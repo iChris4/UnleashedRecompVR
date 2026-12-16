@@ -506,7 +506,7 @@ bool VR::Init(bool vulkan)
     g_runtime = std::make_unique<PortVr::OpenXRRuntime>(LogOpenXR);
 
     bool prepared = g_runtime->Initialize(config) &&
-        (vulkan ? XrVulkan::Prepare(*g_runtime) : XrD3D12::QueryGraphicsRequirements(*g_runtime));
+        (vulkan ? XrVulkan::Prepare(*g_runtime) : XrD3D12::QueryGraphicsRequirements(*g_runtime, Config::VRDeviceRemovalData));
 
     if (!prepared)
     {
@@ -1350,4 +1350,9 @@ bool VR::GetGamepad(XAMINPUT_GAMEPAD& pad)
 void VR::SetRumble(uint16_t leftMotorSpeed, uint16_t rightMotorSpeed)
 {
     XrInput::SetRumble(leftMotorSpeed, rightMotorSpeed);
+}
+
+bool VR::LogDeviceRemoval()
+{
+    return !g_vulkanBackend && g_renderDevice != nullptr && XrD3D12::LogDeviceRemoval(g_renderDevice);
 }

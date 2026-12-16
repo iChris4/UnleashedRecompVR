@@ -193,6 +193,87 @@ void init()
 }
 #endif
 
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+// A code address as module + offset, to map to a source line with the build's
+// PDB (llvm-symbolizer --obj=UnleashedRecomp.exe 0x140000000+offset).
+static std::string DescribeCodeAddress(DWORD64 address)
+{
+    HMODULE module = nullptr;
+    char path[MAX_PATH] = "?";
+
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCSTR>(address), &module) && module != nullptr)
+    {
+        GetModuleFileNameA(module, path, sizeof(path));
+        const char* name = strrchr(path, '\\');
+        return fmt::format("{}+0x{:X}", name != nullptr ? name + 1 : path, address - reinterpret_cast<DWORD64>(module));
+    }
+
+    return fmt::format("0x{:X}", address);
+}
+
+// Logs the exceptions that crash the game (the first few, as code may handle
+// some) with the faulting thread's return addresses, then flushes the log:
+// standard output is buffered when redirected to a file, and a crash would
+// otherwise lose its last lines.
+static LONG WINAPI LogCrashException(EXCEPTION_POINTERS* exception)
+{
+    const EXCEPTION_RECORD* record = exception->ExceptionRecord;
+
+    switch (record->ExceptionCode)
+    {
+    case EXCEPTION_ACCESS_VIOLATION:
+    case EXCEPTION_ILLEGAL_INSTRUCTION:
+    case EXCEPTION_PRIV_INSTRUCTION:
+    case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    case EXCEPTION_IN_PAGE_ERROR:
+        break;
+    default:
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static std::atomic<uint32_t> s_logged;
+    if (s_logged.fetch_add(1) >= 4)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    std::string details;
+    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2)
+    {
+        ULONG_PTR access = record->ExceptionInformation[0];
+        details = fmt::format(" ({} 0x{:X})", access == 0 ? "reading" : (access == 1 ? "writing" : "executing"), record->ExceptionInformation[1]);
+    }
+
+    CONTEXT context = *exception->ContextRecord;
+    std::string stack;
+
+    for (size_t i = 0; i < 48 && context.Rip != 0; i++)
+    {
+        stack += (i == 0 ? "" : " ") + DescribeCodeAddress(context.Rip);
+
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+
+        if (function == nullptr)
+        {
+            // A leaf function: the return address is at the top of the stack.
+            context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
+            context.Rsp += 8;
+        }
+        else
+        {
+            void* handlerData = nullptr;
+            DWORD64 establisherFrame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData, &establisherFrame, nullptr);
+        }
+    }
+
+    LOGFN_ERROR("Exception 0x{:08X}{} on thread {}. Stack: {}", uint32_t(record->ExceptionCode), details, GetCurrentThreadId(), stack);
+    fflush(stdout);
+
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 int main(int argc, char *argv[])
 {
 #ifdef _WIN32
@@ -205,6 +286,10 @@ int main(int argc, char *argv[])
         LOGN_WARNING("OS does not support registry.");
 
     os::logger::Init();
+
+#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+    AddVectoredExceptionHandler(1, LogCrashException);
+#endif
 
     PreloadContext preloadContext;
     preloadContext.PreloadExecutable();

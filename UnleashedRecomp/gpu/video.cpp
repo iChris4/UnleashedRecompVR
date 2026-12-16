@@ -5945,6 +5945,10 @@ void Video::Present()
         g_frameFenceProfiler.End();
         g_commandListStates[g_frame] = false;
 
+        // VR on D3D12: a removed device fails every call from now on; log why.
+        if (VR::IsActive())
+            VR::LogDeviceRemoval();
+
         // Update the GPU profiler with the results from the timestamps of the frame.
         g_queryPools[g_frame]->queryResults();
         const uint64_t *frameTimestamps = g_queryPools[g_frame]->getResults();

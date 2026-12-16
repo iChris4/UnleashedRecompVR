@@ -42,7 +42,7 @@ static std::string WideToUtf8(const wchar_t* text)
     return result;
 }
 
-bool XrD3D12::QueryGraphicsRequirements(PortVr::OpenXRRuntime& runtime)
+bool XrD3D12::QueryGraphicsRequirements(PortVr::OpenXRRuntime& runtime, bool deviceRemovalData)
 {
     PFN_xrGetD3D12GraphicsRequirementsKHR getRequirements = nullptr;
     if (!runtime.LoadFunction("xrGetD3D12GraphicsRequirementsKHR", &getRequirements) || getRequirements == nullptr)
@@ -64,6 +64,128 @@ bool XrD3D12::QueryGraphicsRequirements(PortVr::OpenXRRuntime& runtime)
     LOGFN("[VR] D3D12 adapter LUID {:08X}:{:08X}, minimum feature level 0x{:X}.",
         uint32_t(g_requirements.adapterLuid.HighPart), g_requirements.adapterLuid.LowPart, uint32_t(g_requirements.minFeatureLevel));
 
+    // Device removed extended data: which operation a removed device's command
+    // lists stopped at, and where a page fault was. Applies to devices created
+    // from now on.
+    ID3D12DeviceRemovedExtendedDataSettings* dredSettings = nullptr;
+    if (deviceRemovalData && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dredSettings))))
+    {
+        dredSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        dredSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        dredSettings->Release();
+        LOGN("[VR] D3D12 device removal data (DRED) on.");
+    }
+
+    return true;
+}
+
+static std::string GetBreadcrumbName(D3D12_AUTO_BREADCRUMB_OP op)
+{
+    switch (op)
+    {
+    case D3D12_AUTO_BREADCRUMB_OP_SETMARKER: return "SetMarker";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGINEVENT: return "BeginEvent";
+    case D3D12_AUTO_BREADCRUMB_OP_ENDEVENT: return "EndEvent";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED: return "DrawInstanced";
+    case D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED: return "DrawIndexedInstanced";
+    case D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT: return "ExecuteIndirect";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCH: return "Dispatch";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION: return "CopyBufferRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION: return "CopyTextureRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE: return "CopyResource";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE: return "ResolveSubresource";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW: return "ClearRenderTargetView";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW: return "ClearUnorderedAccessView";
+    case D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW: return "ClearDepthStencilView";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER: return "ResourceBarrier";
+    case D3D12_AUTO_BREADCRUMB_OP_PRESENT: return "Present";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA: return "ResolveQueryData";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCEREGION: return "ResolveSubresourceRegion";
+    case D3D12_AUTO_BREADCRUMB_OP_SETPIPELINESTATE1: return "SetPipelineState1";
+    default: return fmt::format("Op{}", uint32_t(op));
+    }
+}
+
+bool XrD3D12::LogDeviceRemoval(plume::RenderDevice* device)
+{
+    static bool s_logged;
+    if (s_logged || device == nullptr)
+        return s_logged;
+
+    ID3D12Device* d3d = static_cast<plume::D3D12Device*>(device)->d3d;
+    HRESULT reason = d3d->GetDeviceRemovedReason();
+    if (reason == S_OK)
+        return false;
+
+    s_logged = true;
+    LOGFN_ERROR("[VR] The D3D12 device was removed (0x{:08X}).", uint32_t(reason));
+
+    ID3D12DeviceRemovedExtendedData* dred = nullptr;
+    if (FAILED(d3d->QueryInterface(IID_PPV_ARGS(&dred))))
+    {
+        LOGN_ERROR("[VR] No device removal data (DRED); set [VR] VRDeviceRemovalData = true to get it.");
+        return true;
+    }
+
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT breadcrumbs = {};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&breadcrumbs)))
+    {
+        uint32_t listIndex = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE* node = breadcrumbs.pHeadAutoBreadcrumbNode; node != nullptr; node = node->pNext, listIndex++)
+        {
+            uint32_t completed = node->pLastBreadcrumbValue != nullptr ? *node->pLastBreadcrumbValue : 0;
+            if (completed >= node->BreadcrumbCount)
+                continue;
+
+            // The operations done, by kind, then those around the first one not
+            // done (in brackets), repeats folded.
+            std::map<std::string, uint32_t> doneCounts;
+            for (uint32_t i = 0; i < completed; i++)
+                ++doneCounts[GetBreadcrumbName(node->pCommandHistory[i])];
+
+            std::string done;
+            for (const auto& [name, count] : doneCounts)
+                done += fmt::format("{}{} {}", done.empty() ? "" : ", ", count, name);
+
+            std::string around;
+            uint32_t first = completed > 16 ? completed - 16 : 0;
+            uint32_t last = std::min(node->BreadcrumbCount, completed + 6);
+            for (uint32_t i = first; i < last;)
+            {
+                D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
+                uint32_t run = 1;
+                while (i + run < last && node->pCommandHistory[i + run] == op && i + run != completed && i != completed)
+                    run++;
+
+                std::string name = GetBreadcrumbName(op) + (run > 1 ? fmt::format(" x{}", run) : "");
+                around += fmt::format("{}{}", around.empty() ? "" : " ", i == completed ? "[" + name + "]" : name);
+                i += run;
+            }
+
+            LOGFN_ERROR("[VR] Command list #{} on queue {}: {} of {} operations done ({}). Around the first one not done: {}",
+                listIndex, static_cast<const void*>(node->pCommandQueue), completed, node->BreadcrumbCount, done, around);
+        }
+    }
+
+    D3D12_DRED_PAGE_FAULT_OUTPUT pageFault = {};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&pageFault)) && pageFault.PageFaultVA != 0)
+    {
+        auto describe = [](const D3D12_DRED_ALLOCATION_NODE* node)
+            {
+                std::string text;
+                for (; node != nullptr; node = node->pNext)
+                    text += fmt::format("{}{}{}", text.empty() ? "" : ", ", uint32_t(node->AllocationType),
+                        node->ObjectNameA != nullptr ? fmt::format(" '{}'", node->ObjectNameA) : "");
+
+                return text.empty() ? std::string("none") : text;
+            };
+
+        LOGFN_ERROR("[VR] Page fault at GPU address 0x{:X}; allocations there (D3D12_DRED_ALLOCATION_TYPE): {}; freed recently: {}.",
+            pageFault.PageFaultVA, describe(pageFault.pHeadExistingAllocationNode), describe(pageFault.pHeadRecentFreedAllocationNode));
+    }
+
+    dred->Release();
+    fflush(stdout);
     return true;
 }
 

@@ -153,6 +153,11 @@ struct VR
 
     // The game's rumble (XInput motor speeds), applied to the hands each frame.
     static void SetRumble(uint16_t leftMotorSpeed, uint16_t rightMotorSpeed);
+
+    // D3D12: logs once why the device was removed, with the device removal data
+    // (DRED) when [VR] VRDeviceRemovalData is on. True when it was. Call after
+    // waiting on a frame's fence.
+    static bool LogDeviceRemoval();
 #else
     // Builds without OpenXR: VR is never active.
     static bool Init(bool) { return false; }
@@ -177,5 +182,6 @@ struct VR
     static bool IsInputFocused() { return false; }
     static bool GetGamepad(XAMINPUT_GAMEPAD&) { return false; }
     static void SetRumble(uint16_t, uint16_t) {}
+    static bool LogDeviceRemoval() { return false; }
 #endif
 };
