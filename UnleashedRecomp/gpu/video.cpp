@@ -282,6 +282,36 @@ static int32_t g_depthBias;
 static float g_slopeScaledDepthBias;
 static uint32_t g_vertexShaderConstants[0x400];
 static uint32_t g_pixelShaderConstants[0x380];
+
+// VR: when each line (four registers) of g_vertexShaderConstants was last
+// written, as a count of writes, so that caches of what the camera registers
+// imply can tell they are unchanged without comparing them
+// (GetVertexConstantStamp).
+static uint64_t g_vertexConstantWrites = 1;
+static uint64_t g_vertexConstantLineStamps[64];
+
+static void StampVertexConstantLines(uint64_t lines)
+{
+    ++g_vertexConstantWrites;
+
+    for (uint64_t rest = lines; rest != 0; )
+    {
+        size_t line = size_t(std::countl_zero(rest));
+        rest &= ~(0x8000000000000000ull >> line);
+        g_vertexConstantLineStamps[line] = g_vertexConstantWrites;
+    }
+}
+
+// The latest write to any of these registers: unchanged, they hold the same values.
+static uint64_t GetVertexConstantStamp(int32_t firstRegister, uint32_t registerCount)
+{
+    uint64_t stamp = 0;
+    for (size_t line = size_t(firstRegister) / 4; line <= (size_t(firstRegister) + registerCount - 1) / 4 && line < 64; line++)
+        stamp = std::max(stamp, g_vertexConstantLineStamps[line]);
+
+    return stamp;
+}
+
 static SharedConstants g_sharedConstants;
 static GuestTexture* g_textures[16];
 static RenderSamplerDesc g_samplerDescs[16];
@@ -1224,6 +1254,28 @@ struct RenderCommand
 
 static moodycamel::BlockingConcurrentQueue<RenderCommand> g_renderQueue;
 
+// Every thread queues its commands through a producer token of its own: the
+// queue then neither looks the thread up nor allocates and frees a block every
+// 32 commands, which took 5% of the game thread's time. A thread's commands
+// still come out in the order it queued them, as long as all of them go
+// through here (commands queued without the token would form a sub-queue of
+// their own, in no set order with these).
+static moodycamel::ProducerToken& GetRenderQueueToken()
+{
+    thread_local moodycamel::ProducerToken token(g_renderQueue);
+    return token;
+}
+
+static void EnqueueRenderCommand(const RenderCommand& cmd)
+{
+    g_renderQueue.enqueue(GetRenderQueueToken(), cmd);
+}
+
+static void EnqueueRenderCommands(const RenderCommand* commands, size_t count)
+{
+    g_renderQueue.enqueue_bulk(GetRenderQueueToken(), commands, count);
+}
+
 // VR stereo by frame replay. The render thread draws each frame for the left
 // eye as its commands arrive and records them; at ExecuteCommandList it outputs
 // that eye, restores the state it had when the frame began and replays the
@@ -2077,6 +2129,7 @@ static void RestoreVRFrameStart(GuestSurface* backBuffer)
     g_slopeScaledDepthBias = g_vrSnapshot.slopeScaledDepthBias;
     memcpy(g_vertexShaderConstants, g_vrSnapshot.vertexShaderConstants, sizeof(g_vertexShaderConstants));
     memcpy(g_pixelShaderConstants, g_vrSnapshot.pixelShaderConstants, sizeof(g_pixelShaderConstants));
+    StampVertexConstantLines(~0ull);
     g_sharedConstants = g_vrSnapshot.sharedConstants;
     memcpy(g_textures, g_vrSnapshot.textures, sizeof(g_textures));
 
@@ -2718,6 +2771,12 @@ struct VRReflectionCamera
     uint32_t projectionRegisters[16];
     uint32_t viewRegisters[16];
 
+    // Where those values were read, and the registers' stamp then: while the
+    // same registers are unwritten, they need not be compared again.
+    int16_t projectionRegister;
+    int16_t viewRegister;
+    uint64_t stamp;
+
     XrMatrix view;
     XrMatrix projection;
     bool decomposed;
@@ -2738,6 +2797,18 @@ static VRReflectionCamera* GetVRReflectionCamera(const GuestShader* vertexShader
         return nullptr;
 
     VRReflectionCamera& camera = g_vrReflectionCamera;
+    uint64_t stamp = std::max(GetVertexConstantStamp(vertexShader->vrProjectionRegister, 4), GetVertexConstantStamp(vertexShader->vrViewRegister, 4));
+
+    if (camera.valid && camera.stamp == stamp &&
+        camera.projectionRegister == vertexShader->vrProjectionRegister && camera.viewRegister == vertexShader->vrViewRegister)
+    {
+        return &camera;
+    }
+
+    camera.projectionRegister = vertexShader->vrProjectionRegister;
+    camera.viewRegister = vertexShader->vrViewRegister;
+    camera.stamp = stamp;
+
     const uint32_t* projection = g_vertexShaderConstants + vertexShader->vrProjectionRegister * 4;
     const uint32_t* view = g_vertexShaderConstants + vertexShader->vrViewRegister * 4;
 
@@ -3370,24 +3441,48 @@ struct VRCameraPatchCache
     uint32_t view[16];
     uint32_t viewCount;
     VRCameraPatch patch;
+
+    // Where those values were read, and the registers' stamp then (see
+    // VRReflectionCamera).
+    int16_t projectionRegister;
+    int16_t viewRegister;
+    uint64_t stamp;
 };
 
 static VRCameraPatchCache g_vrCameraPatchCache[2];
 
 static bool ComputeVRCameraPatchUncached(VRCameraPatch& patch, uint32_t eyeIndex);
 
-static bool ComputeVRCameraPatch(VRCameraPatch& patch, uint32_t eyeIndex)
+// The eye's camera patch for the current draw (see VRCameraPatchCache), valid
+// until the next call for that eye.
+static bool ComputeVRCameraPatch(const VRCameraPatch*& patch, uint32_t eyeIndex)
 {
     GuestShader* vertexShader = g_pipelineState.vertexShader;
     VRCameraPatchCache& cache = g_vrCameraPatchCache[eyeIndex];
+    patch = &cache.patch;
+
+    uint32_t viewCount = vertexShader->vrViewRegisterCount * 4;
+    uint64_t stamp = std::max(GetVertexConstantStamp(vertexShader->vrProjectionRegister, 4),
+        GetVertexConstantStamp(vertexShader->vrViewRegister, vertexShader->vrViewRegisterCount));
+
+    if (cache.valid && cache.stamp == stamp && cache.generation == g_vrViewsGeneration && cache.viewCount == viewCount &&
+        cache.projectionRegister == vertexShader->vrProjectionRegister && cache.viewRegister == vertexShader->vrViewRegister)
+    {
+        return cache.result;
+    }
 
     const uint32_t* projection = g_vertexShaderConstants + vertexShader->vrProjectionRegister * 4;
     const uint32_t* view = g_vertexShaderConstants + vertexShader->vrViewRegister * 4;
-    uint32_t viewCount = vertexShader->vrViewRegisterCount * 4;
 
-    if (!cache.valid || cache.generation != g_vrViewsGeneration || cache.viewCount != viewCount ||
-        memcmp(cache.projection, projection, sizeof(cache.projection)) != 0 ||
-        memcmp(cache.view, view, viewCount * sizeof(uint32_t)) != 0)
+    bool same = cache.valid && cache.generation == g_vrViewsGeneration && cache.viewCount == viewCount &&
+        memcmp(cache.projection, projection, sizeof(cache.projection)) == 0 &&
+        memcmp(cache.view, view, viewCount * sizeof(uint32_t)) == 0;
+
+    cache.projectionRegister = vertexShader->vrProjectionRegister;
+    cache.viewRegister = vertexShader->vrViewRegister;
+    cache.stamp = stamp;
+
+    if (!same)
     {
         cache.valid = true;
         cache.generation = g_vrViewsGeneration;
@@ -3397,7 +3492,6 @@ static bool ComputeVRCameraPatch(VRCameraPatch& patch, uint32_t eyeIndex)
         cache.result = ComputeVRCameraPatchUncached(cache.patch, eyeIndex);
     }
 
-    patch = cache.patch;
     return cache.result;
 }
 
@@ -3867,7 +3961,7 @@ static void SetRenderState(GuestDevice* device, uint32_t value)
     cmd.type = RenderCommandType::SetRenderState;
     cmd.setRenderState.type = TType;
     cmd.setRenderState.value = value;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void SetRenderStateUnimplemented(GuestDevice* device, uint32_t value)
@@ -5257,7 +5351,7 @@ static void DestructResource(GuestResource* resource)
     RenderCommand cmd;
     cmd.type = RenderCommandType::DestructResource;
     cmd.destructResource.resource = resource;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcDestructResource(const RenderCommand& cmd)
@@ -5298,7 +5392,7 @@ static void UnlockTextureRect(GuestTexture* texture)
     RenderCommand cmd;
     cmd.type = RenderCommandType::UnlockTextureRect;
     cmd.unlockTextureRect.texture = texture;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcUnlockTextureRect(const RenderCommand& cmd)
@@ -5406,7 +5500,7 @@ static void UnlockBuffer(GuestBuffer* buffer)
             RenderCommand cmd;
             cmd.type = (sizeof(T) == 2) ? RenderCommandType::UnlockBuffer16 : RenderCommandType::UnlockBuffer32;
             cmd.unlockBuffer.buffer = buffer;
-            g_renderQueue.enqueue(cmd);
+            EnqueueRenderCommand(cmd);
         }
         else
         {
@@ -5763,7 +5857,7 @@ static void DrawImGui()
     {
         RenderCommand cmd;
         cmd.type = RenderCommandType::DrawImGui;
-        g_renderQueue.enqueue(cmd);
+        EnqueueRenderCommand(cmd);
     }
 }
 
@@ -6029,7 +6123,7 @@ void Video::Present()
 
     RenderCommand cmd;
     cmd.type = RenderCommandType::ExecutePendingStretchRectCommands;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     DrawImGui();
 
@@ -6042,7 +6136,7 @@ void Video::Present()
     }
 
     cmd.type = RenderCommandType::ExecuteCommandList;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     // All the shaders are available at this point. We can precompile embedded PSOs then.
     if (g_shouldPrecompilePipelines)
@@ -6175,7 +6269,7 @@ void Video::Present()
     cmd.type = RenderCommandType::BeginCommandList;
     cmd.beginCommandList.vrMovieFrame = g_guestFrameDrawsMovie;
     g_guestFrameDrawsMovie = false;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     // While the headset paces the frames, the desktop limiter would only add latency.
     if (!pacedByVR && Config::FPS >= FPS_MIN && Config::FPS < FPS_MAX)
@@ -6891,7 +6985,7 @@ static void StretchRect(GuestDevice* device, uint32_t flags, uint32_t, GuestText
     cmd.type = RenderCommandType::StretchRect;
     cmd.stretchRect.flags = flags;
     cmd.stretchRect.texture = texture;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void SetTextureInRenderThread(uint32_t index, GuestTexture* texture);
@@ -6960,7 +7054,7 @@ static void SetDefaultViewport(GuestDevice* device, GuestSurface* surface)
         cmd.setViewport.height = float(surface->height);
         cmd.setViewport.minDepth = 0.0f;
         cmd.setViewport.maxDepth = 1.0f;
-        g_renderQueue.enqueue(cmd);
+        EnqueueRenderCommand(cmd);
 
         device->viewport.x = 0.0f;
         device->viewport.y = 0.0f;
@@ -6976,7 +7070,7 @@ static void SetRenderTarget(GuestDevice* device, uint32_t index, GuestSurface* r
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetRenderTarget;
     cmd.setRenderTarget.renderTarget = renderTarget;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     SetDefaultViewport(device, renderTarget);
 }
@@ -6998,7 +7092,7 @@ static void SetDepthStencilSurface(GuestDevice* device, GuestSurface* depthStenc
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetDepthStencilSurface;
     cmd.setDepthStencilSurface.depthStencil = depthStencil;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     SetDefaultViewport(device, depthStencil);
 }
@@ -7325,7 +7419,7 @@ static void Clear(GuestDevice* device, uint32_t flags, uint32_t, be<float>* colo
     cmd.clear.color[2] = color[2];
     cmd.clear.color[3] = color[3];
     cmd.clear.z = float(z);
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 // Builds the foveation images (see VRFoveation) for the scene's size and the
@@ -7683,7 +7777,7 @@ static void SetViewport(GuestDevice* device, GuestViewport* viewport)
     cmd.setViewport.height = viewport->height;
     cmd.setViewport.minDepth = viewport->minZ;
     cmd.setViewport.maxDepth = viewport->maxZ;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     device->viewport.x = float(viewport->x);
     device->viewport.y = float(viewport->y);
@@ -7729,7 +7823,7 @@ static void SetTexture(GuestDevice* device, uint32_t index, GuestTexture* textur
     cmd.type = RenderCommandType::SetTexture;
     cmd.setTexture.index = index;
     cmd.setTexture.texture = texture;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void SetTextureInRenderThread(uint32_t index, GuestTexture* texture)
@@ -7799,7 +7893,7 @@ static void SetScissorRect(GuestDevice* device, GuestRect* rect)
     cmd.setScissorRect.left = rect->left;
     cmd.setScissorRect.bottom = rect->bottom;
     cmd.setScissorRect.right = rect->right;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcSetScissorRect(const RenderCommand& cmd)
@@ -8276,7 +8370,7 @@ struct LocalRenderCommandQueue
 
     void submit()
     {
-        g_renderQueue.enqueue_bulk(commands, count);
+        EnqueueRenderCommands(commands, count);
     }
 };
 
@@ -8428,6 +8522,7 @@ static void ProcSetVertexShaderConstants(const RenderCommand& cmd)
     auto& args = cmd.setVertexShaderConstants;
 
     UnpackConstantLines(g_vertexShaderConstants, args.memory, args.lines);
+    StampVertexConstantLines(args.lines);
     g_dirtyStates.vertexShaderConstants = true;
 }
 
@@ -8957,7 +9052,7 @@ static void FlushRenderStateForRenderThread()
     uint32_t vrFirstEye = (!g_vrSinglePass && g_vrPass > 0) ? uint32_t(g_vrPass) : 0;
     uint32_t vrPatchedEyes = std::max(vrVertexBlocks, vrPixelBlocks);
 
-    VRCameraPatch vrCameraPatches[2];
+    const VRCameraPatch* vrCameraPatches[2] = {};
     bool vrPatch[2] = {};
 
     if (vrDrawKind == VRDrawKind::Camera && (g_dirtyStates.vertexShaderConstants || g_dirtyStates.pixelShaderConstants))
@@ -8975,7 +9070,7 @@ static void FlushRenderStateForRenderThread()
         auto patchVertexConstants = [&](float* constants, uint32_t i)
             {
                 if (vrPatch[i])
-                    PatchVRVertexShaderConstants(constants, vrCameraPatches[i]);
+                    PatchVRVertexShaderConstants(constants, *vrCameraPatches[i]);
                 else if (vrDrawKind == VRDrawKind::Reflection)
                     PatchVRReflectionProjection(constants, vrFirstEye + i);
             };
@@ -9001,7 +9096,7 @@ static void FlushRenderStateForRenderThread()
                 bool count = (g_vrPass == 0 && i == 0);
 
                 if (vrPatch[i] && vrPixelPatchShader != nullptr)
-                    PatchVRPixelShaderConstants(constants, vrCameraPatches[i]);
+                    PatchVRPixelShaderConstants(constants, *vrCameraPatches[i]);
 
                 if (vrNeutraliseBoost)
                     NeutraliseVRBoostPass(constants, count);
@@ -9635,7 +9730,7 @@ static void SetVertexDeclaration(GuestDevice* device, GuestVertexDeclaration* ve
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetVertexDeclaration;
     cmd.setVertexDeclaration.vertexDeclaration = vertexDeclaration;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 
     device->vertexDeclaration = g_memory.MapVirtual(vertexDeclaration);
 }
@@ -9826,7 +9921,7 @@ static void SetVertexShader(GuestDevice* device, GuestShader* shader)
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetVertexShader;
     cmd.setVertexShader.shader = shader;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcSetVertexShader(const RenderCommand& cmd)
@@ -9842,7 +9937,7 @@ static void SetStreamSource(GuestDevice* device, uint32_t index, GuestBuffer* bu
     cmd.setStreamSource.buffer = buffer;
     cmd.setStreamSource.offset = offset;
     cmd.setStreamSource.stride = stride;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcSetStreamSource(const RenderCommand& cmd)
@@ -9869,7 +9964,7 @@ static void SetIndices(GuestDevice* device, GuestBuffer* buffer)
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetIndices;
     cmd.setIndices.buffer = buffer;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcSetIndices(const RenderCommand& cmd)
@@ -9891,7 +9986,7 @@ static void SetPixelShader(GuestDevice* device, GuestShader* shader)
     RenderCommand cmd;
     cmd.type = RenderCommandType::SetPixelShader;
     cmd.setPixelShader.shader = shader;
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void ProcSetPixelShader(const RenderCommand& cmd)
@@ -10993,7 +11088,7 @@ static void CompilePipeline(XXH64_hash_t pipelineHash, const PipelineState& pipe
     cmd.type = RenderCommandType::AddPipeline;
     cmd.addPipeline.hash = pipelineHash;
     cmd.addPipeline.pipeline = pipeline.release();
-    g_renderQueue.enqueue(cmd);
+    EnqueueRenderCommand(cmd);
 }
 
 static void PipelineCompilerThread()
